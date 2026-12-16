@@ -1,0 +1,190 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Offline prototype board",
+  "description": "Validate board.json here and the independent scope.json against #/$defs/scope. Run board.py for cross-file, graph, step and placement checks.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "title", "lang", "views", "entries", "pages", "flows"],
+  "properties": {
+    "version": {"type": "integer", "const": 1},
+    "title": {"$ref": "#/$defs/text"},
+    "lang": {"type": "string", "pattern": "^[A-Za-z0-9-]+$"},
+    "views": {
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": {"$ref": "#/$defs/slug"},
+      "additionalProperties": {
+        "type": "array", "minItems": 2, "maxItems": 2,
+        "items": {"type": "integer", "minimum": 1, "maximum": 16384}
+      }
+    },
+    "viewportException": {"$ref": "#/$defs/text"},
+    "entries": {
+      "type": "array", "minItems": 1, "uniqueItems": true,
+      "items": {"$ref": "#/$defs/productScene"}
+    },
+    "pages": {
+      "type": "array", "minItems": 2, "uniqueItems": true,
+      "prefixItems": [{
+        "$ref": "#/$defs/page",
+        "properties": {
+          "id": {"const": "system"},
+          "states": {"const": ["gallery"]},
+          "exceptions": {"maxProperties": 0}
+        }
+      }],
+      "items": {"$ref": "#/$defs/productPage"}
+    },
+    "flows": {
+      "type": "array", "uniqueItems": true,
+      "items": {
+        "type": "object", "additionalProperties": false,
+        "required": ["from", "to", "label"],
+        "properties": {
+          "from": {"$ref": "#/$defs/productScene"},
+          "to": {"$ref": "#/$defs/productScene"},
+          "label": {"$ref": "#/$defs/text"}
+        }
+      }
+    },
+    "gap": {"type": "integer", "minimum": 48, "maximum": 400, "default": 90},
+    "positions": {
+      "type": "object",
+      "description": "Override a frame's top left corner as [x, y]. Reserve the gap horizontally and the gap plus 90 pixels vertically for captions.",
+      "propertyNames": {"pattern": "^[a-z][a-z0-9-]*\\.[a-z][a-z0-9-]*/[a-z][a-z0-9-]*$"},
+      "additionalProperties": {
+        "type": "array", "minItems": 2, "maxItems": 2,
+        "prefixItems": [{"type": "integer", "minimum": 0}, {"type": "integer", "minimum": 100}]
+      }
+    },
+    "experiments": {"$ref": "#/$defs/experiments"}
+  },
+  "if": {
+    "properties": {
+      "views": {
+        "description": "At least one mobile width and at least one desktop width, under any viewport names.",
+        "allOf": [
+          {"not": {"additionalProperties": {"not": {"prefixItems": [{"minimum": 320, "maximum": 440}]}}}},
+          {"not": {"additionalProperties": {"not": {"prefixItems": [{"minimum": 1024}]}}}}
+        ]
+      }
+    }
+  },
+  "then": {"not": {"required": ["viewportException"]}},
+  "else": {"required": ["viewportException"]},
+  "$defs": {
+    "text": {"type": "string", "pattern": "\\S"},
+    "slug": {"type": "string", "pattern": "^[a-z][a-z0-9-]*$"},
+    "productScene": {"type": "string", "pattern": "^(?!system\\.)[a-z][a-z0-9-]*\\.[a-z][a-z0-9-]*$"},
+    "scope": {
+      "title": "Frozen product scope",
+      "type": "array", "minItems": 1, "uniqueItems": true,
+      "items": {
+        "type": "object", "additionalProperties": false,
+        "required": ["id", "role", "route", "states"],
+        "properties": {
+          "id": {"type": "string", "pattern": "^[a-z][a-z0-9-]*$", "not": {"const": "system"}},
+          "role": {"type": "string", "pattern": "\\S"},
+          "route": {"type": "string", "pattern": "\\S"},
+          "states": {
+            "type": "array", "minItems": 1, "uniqueItems": true,
+            "items": {"type": "string", "pattern": "^[a-z][a-z0-9-]*$"}
+          }
+        }
+      }
+    },
+    "page": {
+      "type": "object", "additionalProperties": false,
+      "required": ["id", "name", "role", "route", "states", "components"],
+      "properties": {
+        "id": {"$ref": "#/$defs/slug"},
+        "name": {"$ref": "#/$defs/text"},
+        "role": {"$ref": "#/$defs/text"},
+        "route": {"$ref": "#/$defs/text"},
+        "states": {
+          "type": "array", "minItems": 1, "uniqueItems": true,
+          "items": {"$ref": "#/$defs/slug"}
+        },
+        "components": {
+          "type": "array", "minItems": 1, "uniqueItems": true,
+          "items": {"$ref": "#/$defs/text"}
+        },
+        "exceptions": {
+          "type": "object",
+          "propertyNames": {"enum": ["empty", "loading", "error"]},
+          "additionalProperties": {"$ref": "#/$defs/text"}
+        }
+      }
+    },
+    "productPage": {
+      "$ref": "#/$defs/page",
+      "properties": {"id": {"not": {"const": "system"}}},
+      "allOf": [
+        {"oneOf": [
+          {"properties": {"states": {"contains": {"const": "empty"}}}},
+          {"required": ["exceptions"], "properties": {"exceptions": {"required": ["empty"]}}}
+        ]},
+        {"oneOf": [
+          {"properties": {"states": {"contains": {"const": "loading"}}}},
+          {"required": ["exceptions"], "properties": {"exceptions": {"required": ["loading"]}}}
+        ]},
+        {"oneOf": [
+          {"properties": {"states": {"contains": {"const": "error"}}}},
+          {"required": ["exceptions"], "properties": {"exceptions": {"required": ["error"]}}}
+        ]}
+      ]
+    },
+    "experiments": {
+      "type": "object", "additionalProperties": false,
+      "required": ["axes", "variants", "parameters"],
+      "properties": {
+        "axes": {
+          "type": "array", "minItems": 1, "uniqueItems": true,
+          "items": {
+            "type": "object", "additionalProperties": false,
+            "required": ["id", "label", "options"],
+            "properties": {
+              "id": {"$ref": "#/$defs/slug"},
+              "label": {"$ref": "#/$defs/text"},
+              "options": {
+                "type": "array", "minItems": 2, "uniqueItems": true,
+                "items": {"$ref": "#/$defs/slug"}
+              }
+            }
+          }
+        },
+        "variants": {
+          "type": "array", "minItems": 2, "maxItems": 5, "uniqueItems": true,
+          "items": {
+            "type": "object", "additionalProperties": false,
+            "required": ["name", "values"],
+            "properties": {
+              "name": {"$ref": "#/$defs/text"},
+              "values": {
+                "type": "object", "minProperties": 1,
+                "propertyNames": {"$ref": "#/$defs/slug"},
+                "additionalProperties": {"$ref": "#/$defs/slug"}
+              }
+            }
+          }
+        },
+        "parameters": {
+          "type": "array", "uniqueItems": true,
+          "items": {
+            "type": "object", "additionalProperties": false,
+            "required": ["id", "label", "min", "max", "step", "value", "unit"],
+            "properties": {
+              "id": {"$ref": "#/$defs/slug"},
+              "label": {"$ref": "#/$defs/text"},
+              "min": {"type": "number"},
+              "max": {"type": "number"},
+              "step": {"type": "number", "exclusiveMinimum": 0},
+              "value": {"type": "number"},
+              "unit": {"enum": ["px", "rem", "ms", "%", ""]}
+            }
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,5 @@
+[
+  {"id":"roster", "role":"Staff", "route":"/shifts", "states":["ready", "empty", "loading", "error"]},
+  {"id":"swap", "role":"Staff", "route":"/shifts/17/exchange", "states":["review", "conflict"]},
+  {"id":"request", "role":"Staff", "route":"/requests/8", "states":["pending"]}
+]

@@ -1,0 +1,58 @@
+{
+  "version": 1,
+  "title": "Shift exchange",
+  "lang": "en",
+  "views": {"desktop": [1280, 800], "phone": [390, 844]},
+  "entries": ["roster.ready", "roster.empty", "roster.loading", "roster.error", "swap.conflict"],
+  "pages": [
+    {
+      "id": "system", "name": "Design system", "role": "Designer", "route": "reference:components",
+      "states": ["gallery"], "components": ["Typography", "Shift", "Button", "Reason field"]
+    },
+    {
+      "id": "roster", "name": "My shifts", "role": "Staff", "route": "/shifts",
+      "states": ["ready", "empty", "loading", "error"], "components": ["Shift", "Button"]
+    },
+    {
+      "id": "swap", "name": "Request exchange", "role": "Staff", "route": "/shifts/17/exchange",
+      "states": ["review", "conflict"], "components": ["Shift", "Reason field", "Button"],
+      "exceptions": {
+        "empty": "An offer must be selected on the roster to open review.",
+        "loading": "Review uses the roster snapshot already in memory.",
+        "error": "The tested rejection is a changed schedule, shown in swap.conflict."
+      }
+    },
+    {
+      "id": "request", "name": "Exchange status", "role": "Staff", "route": "/requests/8",
+      "states": ["pending"], "components": ["Shift", "Button"],
+      "exceptions": {
+        "empty": "Only a submitted exchange has a receipt.",
+        "loading": "The receipt uses the submit response without another fetch.",
+        "error": "A failed exchange stays in review and never opens the receipt."
+      }
+    }
+  ],
+  "flows": [
+    {"from": "roster.ready", "to": "swap.review", "label": "Swap shift"},
+    {"from": "swap.review", "to": "request.pending", "label": "Request approval"},
+    {"from": "request.pending", "to": "roster.ready", "label": "Withdraw request"},
+    {"from": "swap.review", "to": "roster.ready", "label": "Cancel"},
+    {"from": "swap.conflict", "to": "swap.review", "label": "Review latest offer"},
+    {"from": "swap.conflict", "to": "roster.ready", "label": "Back to my shifts"},
+    {"from": "roster.empty", "to": "roster.ready", "label": "Previous week"},
+    {"from": "roster.loading", "to": "roster.ready", "label": "Show saved schedule"},
+    {"from": "roster.error", "to": "roster.loading", "label": "Retry"}
+  ],
+  "experiments": {
+    "axes": [
+      {"id": "layout", "label": "Shift comparison", "options": ["columns", "stack"]},
+      {"id": "notice", "label": "Approval reminder", "options": ["inline", "callout"]}
+    ],
+    "variants": [
+      {"name": "Compare shifts", "values": {"layout": "columns", "notice": "inline"}},
+      {"name": "Read in order", "values": {"layout": "stack", "notice": "inline"}},
+      {"name": "Highlight approval", "values": {"layout": "columns", "notice": "callout"}}
+    ],
+    "parameters": [{"id": "space", "label": "Row padding", "min": 8, "max": 32, "step": 2, "value": 24, "unit": "px"}]
+  }
+}

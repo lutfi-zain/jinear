@@ -1,0 +1,19 @@
+{
+  "skills": {
+    "lz-software-factory-lite": {
+      "commit": "7cb425821e1b44fa3a29c9149dadf16489a0de27",
+      "computedHash": "fefd818ee170f190d636d6ee371ab8b3b3c66df10feddf19191158d8063b6a35",
+      "skillPath": "skills/lz-software-factory-lite/SKILL.md",
+      "source": "lutfi-zain/lz-skills",
+      "sourceType": "github"
+    },
+    "lz-ui-factory": {
+      "commit": "7cb425821e1b44fa3a29c9149dadf16489a0de27",
+      "computedHash": "f35daa11cbed34173836a64b408f71f8f2f673f406f646b5fa7d31a872c62ba5",
+      "skillPath": "skills/lz-ui-factory/SKILL.md",
+      "source": "lutfi-zain/lz-skills",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}

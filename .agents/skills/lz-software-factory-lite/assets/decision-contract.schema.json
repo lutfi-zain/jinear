@@ -1,0 +1,234 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/lutfi-zain/lz-skills/blob/main/skills/lz-software-factory-lite/assets/decision-contract.schema.json",
+  "title": "LZ Software Factory Decision Selector Contract",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "lang", "meta", "ui", "output", "steps"],
+  "properties": {
+    "schemaVersion": { "const": "1.0.0" },
+    "lang": { "type": "string", "minLength": 2, "pattern": ".*\\S.*" },
+    "meta": {
+      "type": "object",
+      "required": ["brandBadge", "pillarCode", "pillarName", "project"],
+      "properties": {
+        "brandBadge": { "$ref": "#/$defs/nonEmptyString" },
+        "pillarCode": { "$ref": "#/$defs/nonEmptyString" },
+        "pillarName": { "$ref": "#/$defs/nonEmptyString" },
+        "project": { "$ref": "#/$defs/nonEmptyString" },
+        "pageTitle": { "$ref": "#/$defs/nonEmptyString" }
+      }
+    },
+    "ui": {
+      "type": "object",
+      "description": "All visible interface strings rendered in the user's conversation language.",
+      "required": [
+        "navAria",
+        "btnDetail",
+        "btnSelectSingle",
+        "btnSelectedSingle",
+        "btnToggleOn",
+        "btnToggleOff",
+        "btnPrevStep",
+        "btnNextStep",
+        "btnCopy",
+        "btnCopied",
+        "btnCopyFallback",
+        "recFlag",
+        "libRecFlag",
+        "statusSelected",
+        "statusReady",
+        "statusActiveSingle",
+        "selectionSingleBadge",
+        "selectionMultipleBadge",
+        "summaryKicker",
+        "noneSelected",
+        "notePlaceholder",
+        "noteAria",
+        "previewOpen",
+        "previewClose",
+        "copyReady",
+        "copyBlocked",
+        "toastCopied",
+        "heuristicButton",
+        "heuristicAria",
+        "heuristicKicker",
+        "modalKicker",
+        "modalWhat",
+        "modalFit",
+        "modalBestPractices",
+        "modalDocs",
+        "modalClose",
+        "modalCloseAria",
+        "modalConfirmSingle",
+        "modalConfirmMultiAdd",
+        "modalConfirmMultiKeep",
+        "selectedCountWord",
+        "noNotesWord",
+        "emptyStepPrompt",
+        "promptIntro",
+        "promptNotesLabel",
+        "promptOutro",
+        "loadTitle",
+        "loadSubtitle",
+        "loadButton",
+        "loadErrorPrefix",
+        "emptyGroupMessage"
+      ],
+      "properties": {
+        "pageTitle": { "$ref": "#/$defs/nonEmptyString" }
+      },
+      "additionalProperties": { "$ref": "#/$defs/nonEmptyString" }
+    },
+    "output": {
+      "type": "object",
+      "required": ["nextStepInstruction"],
+      "properties": {
+        "nextStepInstruction": { "$ref": "#/$defs/nonEmptyString" }
+      }
+    },
+    "steps": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 7,
+      "items": {
+        "type": "object",
+        "required": ["id", "tabLabel", "title", "subtitle", "selectionMode", "minSelect"],
+        "properties": {
+          "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]*$" },
+          "tabLabel": { "$ref": "#/$defs/nonEmptyString" },
+          "title": { "$ref": "#/$defs/nonEmptyString" },
+          "subtitle": { "$ref": "#/$defs/nonEmptyString" },
+          "selectionMode": { "enum": ["single", "multiple"] },
+          "minSelect": { "type": "integer", "minimum": 0 },
+          "maxSelect": { "type": ["integer", "null"], "minimum": 1 },
+          "autoAdvanceOnSingleSelect": { "type": "boolean" },
+          "layoutCols": { "enum": ["auto", "2", "3", 2, 3] },
+          "dependsOn": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]*$" },
+          "items": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/optionItem" } },
+          "itemGroups": {
+            "type": "object",
+            "minProperties": 1,
+            "additionalProperties": {
+              "type": "array",
+              "minItems": 1,
+              "items": { "$ref": "#/$defs/optionItem" }
+            }
+          }
+        },
+        "allOf": [
+          {
+            "if": { "properties": { "selectionMode": { "const": "single" } } },
+            "then": {
+              "required": ["maxSelect"],
+              "properties": {
+                "minSelect": { "type": "integer", "minimum": 0, "maximum": 1 },
+                "maxSelect": { "const": 1 }
+              }
+            }
+          },
+          {
+            "oneOf": [
+              {
+                "required": ["items"],
+                "not": { "anyOf": [{ "required": ["dependsOn"] }, { "required": ["itemGroups"] }] }
+              },
+              {
+                "required": ["dependsOn", "itemGroups"],
+                "not": { "required": ["items"] }
+              }
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "$defs": {
+    "nonEmptyString": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": ".*\\S.*"
+    },
+    "optionItem": {
+      "type": "object",
+      "required": [
+        "id",
+        "index",
+        "title",
+        "subtitle",
+        "tags",
+        "meters",
+        "recommended",
+        "defaultSelected",
+        "tooltip",
+        "description",
+        "fitRationale",
+        "bestPractices",
+        "docs"
+      ],
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]*$" },
+        "index": { "$ref": "#/$defs/nonEmptyString" },
+        "title": { "$ref": "#/$defs/nonEmptyString" },
+        "subtitle": { "$ref": "#/$defs/nonEmptyString" },
+        "tags": { "type": "array", "maxItems": 5, "items": { "$ref": "#/$defs/nonEmptyString" } },
+        "meters": {
+          "type": "array",
+          "maxItems": 4,
+          "items": {
+            "type": "object",
+            "required": ["label", "value", "max"],
+            "properties": {
+              "label": { "$ref": "#/$defs/nonEmptyString" },
+              "value": { "type": "integer", "minimum": 0, "maximum": 5 },
+              "max": { "type": "integer", "minimum": 1, "maximum": 5 }
+            }
+          }
+        },
+        "recommended": { "type": "boolean" },
+        "defaultSelected": { "type": "boolean" },
+        "tooltip": {
+          "type": "object",
+          "required": ["title", "sections"],
+          "properties": {
+            "title": { "$ref": "#/$defs/nonEmptyString" },
+            "sections": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 4,
+              "items": {
+                "type": "object",
+                "required": ["heading", "tone", "points"],
+                "properties": {
+                  "heading": { "$ref": "#/$defs/nonEmptyString" },
+                  "tone": { "enum": ["positive", "negative", "neutral"] },
+                  "marker": { "type": "string", "minLength": 1, "maxLength": 4, "pattern": ".*\\S.*" },
+                  "points": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/nonEmptyString" } }
+                }
+              }
+            }
+          }
+        },
+        "description": { "$ref": "#/$defs/nonEmptyString" },
+        "fitRationale": { "$ref": "#/$defs/nonEmptyString" },
+        "bestPractices": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/nonEmptyString" } },
+        "docs": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "required": ["label", "url"],
+            "properties": {
+              "label": { "$ref": "#/$defs/nonEmptyString" },
+              "url": {
+                "type": "string",
+                "format": "uri",
+                "pattern": "^https?://[^\\s/@]+(:[0-9]+)?(/.*)?$"
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

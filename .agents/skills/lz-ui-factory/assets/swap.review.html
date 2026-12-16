@@ -1,0 +1,12 @@
+<header><span>Orchard Books</span><span>Alex Kim</span></header>
+<main>
+  <small>Shift exchange</small>
+  <h1>Trade with Sam?</h1>
+  <section><div><strong>You take Saturday 19</strong>12:00 to 18:00 · Front desk</div><div><strong>Sam takes Friday 18</strong>12:00 to 18:00 · Front desk</div></section>
+  <p class="notice">Your manager must approve the exchange before your schedule changes.</p>
+  <form data-go="request.pending" autocomplete="off">
+    <label>Reason for exchange<input name="reason" data-store required maxlength="120"></label>
+    <button type="submit">Request approval</button>
+    <button type="button" class="secondary" data-clear data-go="roster.ready">Cancel</button>
+  </form>
+</main>

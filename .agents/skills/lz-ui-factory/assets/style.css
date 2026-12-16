@@ -1,0 +1,29 @@
+* {box-sizing:border-box}
+:root {--paper:#f7f7f2; --ink:#183832; --action:#125342; --ease-out-quad:cubic-bezier(.25,.46,.45,.94); --ease-out-quint:cubic-bezier(.23,1,.32,1)}
+body {margin:0; background:var(--paper); color:var(--ink); font: 1rem/1.5 system-ui, sans-serif}
+header {display:flex; justify-content:space-between; gap:1rem; padding:1.2rem 6%; border-bottom:1px solid #c3cdc3; font-weight:650}
+main {max-width:48rem; padding:clamp(2rem,9vh,6rem) 6% 3rem; margin:auto; box-sizing:content-box}
+h1 {font:normal clamp(2.2rem,5vw,3.8rem)/1.08 Georgia,serif; margin:.6rem 0 1.5rem; letter-spacing:-.035em}
+p {max-width:54ch; font-size:1.125rem}
+small {font-weight:700; color:#4c6458; letter-spacing:.09em; text-transform:uppercase}
+section {display:flex; flex-wrap:wrap; gap:1.2rem; align-items:center; justify-content:space-between; border-block:1px solid #c3cdc3; padding:var(--tune-space,24px) 0; margin-block:2rem}
+[data-axis-layout="stack"] section {flex-direction:column;align-items:start}
+[data-axis-notice="callout"] .notice {background:#f6e7be;border-inline-start:4px solid #945100;padding:.75rem 1rem}
+label {display:block;font-weight:600;margin:1rem 0}
+input {display:block;width:100%;padding:.75rem;font:inherit;font-weight:400;color:inherit;background:white;border:1px solid #687970;border-radius:6px;margin-top:.4rem}
+input:user-invalid {border-color:#a53912}
+[data-bind] {overflow-wrap:anywhere}
+.palette,.samples {display:flex;gap:8px;flex-wrap:wrap}
+.palette span {padding:.5rem 1rem;border:1px solid #687970}
+.palette span:nth-child(2) {background:var(--ink);color:white}
+.palette span:nth-child(3) {background:var(--action);color:white}
+strong {display:block; font-size:1.2rem}
+button,.samples span {background:var(--action); border:0; color:white; border-radius:6px; padding:.85rem 1.1rem; font:600 1rem system-ui}
+button {cursor:pointer;transition:transform 150ms var(--ease-out-quad),background-color 150ms ease}
+button:active:not(:disabled) {transform:scale(.97)}
+button:disabled {cursor:default;background:#dce2dc;color:var(--ink)}
+button.secondary,.samples .secondary {background:transparent; color:var(--action); text-decoration:underline; text-underline-offset:.22em}
+button:focus-visible {outline:3px solid #a53912; outline-offset:3px}
+@media(hover:hover) and (pointer:fine){button:hover:not(:disabled){background:#0b3930;color:white}}
+@media(prefers-reduced-motion:reduce){button{transition:background-color 150ms ease}button:active:not(:disabled){transform:none}}
+@media(max-width:32rem){button {width:100%}}

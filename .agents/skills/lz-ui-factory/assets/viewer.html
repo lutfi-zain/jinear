@@ -1,0 +1,382 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Prototype board</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;height:100vh;height:100dvh;display:flex;flex-direction:column;color:#212827;background:white;font:15px/1.4 system-ui,sans-serif}
+header,.tools{display:flex;align-items:center;flex-wrap:wrap;gap:6px}
+header{padding:10px 16px;border-bottom:1px solid #d1d6d5;gap:10px}
+h1{font-size:17px;letter-spacing:-.02em;margin:0 auto 0 0;overflow-wrap:anywhere}
+button,select{font:inherit;min-height:40px;min-width:40px;background:white;color:inherit;cursor:pointer;border:1px solid #c5cdcc;border-radius:6px;padding:6px 12px}
+button{transition:transform 150ms cubic-bezier(.25,.46,.45,.94),background-color 150ms ease}
+button:active:not(:disabled){transform:scale(.97)}
+select{max-width:100%;min-width:0;font-size:16px;flex:0 1 22rem}
+button:focus-visible,select:focus-visible,main:focus-visible{outline:3px solid #2166b1;outline-offset:-3px}
+#play{background:#202929;color:white;border-color:#202929;font-weight:600}
+output{display:inline-block;text-align:center;width:6ch;font-variant-numeric:tabular-nums}
+main{position:relative;isolation:isolate;overflow:hidden;flex:1;background:radial-gradient(circle,#c6cdcc .85px,transparent 1px) 0 0/18px 18px,#edf0ef;cursor:grab;touch-action:pinch-zoom;user-select:none;-webkit-user-select:none}
+main.drag{cursor:grabbing}
+#plane,.frame{position:absolute;top:0;left:0;transform-origin:0 0}
+.frame{background:white;box-shadow:0 2px 10px #19252222;outline:1px solid #c5cfcd;cursor:pointer}
+.frame.active{outline:var(--ring) solid #1262b2}
+.frame span{position:absolute;bottom:100%;padding-bottom:16px;left:0;font-size:clamp(16px,var(--label),46px);font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%}
+.active span{color:#0b5194}
+iframe{display:block;border:none;background:white}
+.frame iframe{pointer-events:none}
+footer{display:flex;flex-wrap:wrap;gap:6px 20px;justify-content:space-between;border-top:1px solid #d1d6d5;padding:9px 16px;color:#465552;font-size:14px;overflow-wrap:anywhere}
+dialog{max-width:100%;max-height:100%;border:none;padding:0;color:inherit;border-radius:8px}
+dialog::backdrop{background:#13201fc9}
+dialog header{justify-content:space-between;position:sticky;top:0;background:white}
+#current{flex:1;min-width:0;overflow-wrap:anywhere}
+#stage{overflow:auto;max-width:100vw;max-height:calc(100dvh - 80px)}
+[hidden]{display:none!important}
+.viewbar,#mix{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:7px 16px;border-bottom:1px solid #d1d6d5}
+.viewbar select{flex:0 1 14rem}
+#mix{background:#f4f7f6;overflow:auto;max-height:35dvh}
+#mix label{display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:14px}
+#mix select{flex:auto}
+#mix output{width:auto}
+.panel{width:min(54rem,96vw);max-height:88dvh;overscroll-behavior:contain}
+.panel header{z-index:1}
+.panel h2{font-size:18px;margin:0}
+.panel section{padding:16px;overflow-wrap:anywhere}
+.panel p{margin:0 0 14px}
+#links{display:grid;gap:14px}
+.branch{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) minmax(0,1fr);align-items:center}
+.branch button{overflow-wrap:anywhere}
+.edge{border-bottom:2px solid #506d66;position:relative;text-align:center;margin:0 6px 14px;padding:0 0 4px;color:#344e46;font-size:14px}
+.edge::after{content:"";position:absolute;right:0;bottom:-5px;width:8px;height:8px;border-top:2px solid;border-right:2px solid;transform:rotate(45deg)}
+#starts button{margin:0 6px 6px 0}
+#results li{margin-block:10px}
+#probe{position:fixed;top:0;left:-20000px;pointer-events:none}
+@media(max-width:700px){.viewbar,#mix{padding:6px;gap:4px}.viewbar select{flex-basis:100%}button{padding-inline:9px}.branch button{padding:6px;font-size:14px}.panel section{padding:10px}}
+@media(pointer:coarse){button,select{min-height:44px;min-width:44px}}
+@media(max-width:700px){header{padding:8px;gap:6px}select{flex-basis:100%;width:100%}.tools{flex:1}#play{margin-left:auto}footer{padding:6px 10px}footer span:last-child{display:none}}
+@media(hover:hover) and (pointer:fine){button:hover:not(:disabled){background:#e8efee}#play:hover:not(:disabled){background:#354c47}.frame:hover{outline:var(--ring) solid #1262b2}}
+@media(prefers-reduced-motion:reduce){button{transition:background-color 150ms ease}button:active:not(:disabled){transform:none}}
+</style>
+<header>
+  <h1 id="title"></h1>
+  <select id="index" aria-label="Go to frame"></select>
+  <div class="tools">
+    <button id="minus" aria-label="Zoom out">−</button><output id="scale" aria-label="Zoom"></output><button id="plus" aria-label="Zoom in">+</button>
+    <button id="fit">Fit all</button><button id="actual">1:1</button><button id="play">Play</button>
+  </div>
+</header>
+<nav class="viewbar" aria-label="Review">
+  <button id="map">Flow map</button>
+  <button id="audit">Audit DOM</button>
+  <button id="tune" aria-expanded="false" aria-controls="mix" hidden>Mix &amp; tune</button>
+  <select id="variant" aria-label="Design variant" hidden></select>
+</nav>
+<div id="mix" hidden></div>
+<main tabindex="0" aria-label="Prototype canvas. Arrow keys to pan, plus or minus to zoom. Choose a frame above to play it."><div id="plane" aria-hidden="true"></div></main>
+<footer><span id="info"></span><span>Drag to pan · Select a frame to play</span></footer>
+<dialog class="panel" id="flow" aria-labelledby="map-title">
+  <header><h2 id="map-title">Flow map</h2><form method="dialog"><button>Close</button></form></header>
+  <section>
+    <p>Start points</p><p id="starts"></p>
+    <p>Choose a screen to try it at the selected viewport.</p><div id="links"></div>
+  </section>
+</dialog>
+<dialog class="panel" id="report" aria-labelledby="audit-title">
+  <header><h2 id="audit-title">Rendered accessibility checks</h2><form method="dialog"><button>Close</button></form></header>
+  <section>
+    <p>Spot checks for the current design. Verify keyboard use, screen readers and motion separately.</p>
+    <p id="progress" role="status"></p>
+    <button id="download" disabled>Save report</button><ul id="results"></ul>
+  </section>
+</dialog>
+<iframe id="probe" sandbox="allow-same-origin" inert tabindex="-1" aria-hidden="true" title="Audit viewport"></iframe>
+<dialog id="playback" aria-labelledby="current">
+  <header><strong id="current" aria-live="polite"></strong><button id="reset">Restart</button><button id="close">Close</button></header>
+  <div id="stage"><iframe id="player" title="Interactive prototype" sandbox="allow-same-origin allow-forms"></iframe></div>
+</dialog>
+<script type="application/json" id="inventory">BOARD_JSON</script>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const board = JSON.parse($('inventory').textContent);
+const surface = document.querySelector('main'), plane = $('plane'), picker = $('index');
+const dialog = $('playback'), player = $('player');
+document.title = $('title').textContent = board.title;
+const frames = board.frames;
+const pages = new Map(board.pages.map(page => [page.id,page]));
+const frameIndex = new Map();
+let right = 0, bottom = 0;
+
+function saveJSON(name,data) {
+  const link = document.createElement('a');
+  link.href = URL.createObjectURL(new Blob([JSON.stringify(data,null,2)],{type:'application/json'}));
+  link.download = name;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href),1000);
+}
+
+const experiments = board.experiments;
+const axes = new Map(), sliders = new Map();
+function configuration() {
+  const values = inputs => Object.fromEntries(Array.from(inputs, ([id,input]) => [id,input.value]));
+  return {axes:values(axes), parameters:values(sliders)};
+}
+function applyDesign(doc) {
+  if (!experiments || !doc?.documentElement) return;
+  const root = doc.documentElement;
+  for (const [id,input] of axes) root.setAttribute(`data-axis-${id}`,input.value);
+  for (const param of experiments.parameters)
+    root.style.setProperty(`--tune-${param.id}`,sliders.get(param.id).value + param.unit);
+}
+function setupExperiments() {
+  const {variants,parameters} = experiments;
+  const chooser = $('variant'), panel = $('mix');
+  chooser.hidden = $('tune').hidden = false;
+  variants.forEach((variant,i) => chooser.add(new Option(variant.name,i)));
+  const custom = new Option('Custom mix','custom'); custom.disabled = true; chooser.add(custom);
+  function refresh() {
+    const index = variants.findIndex(v => experiments.axes.every(a => v.values[a.id] === axes.get(a.id).value));
+    chooser.value = index < 0 ? 'custom' : String(index);
+    for (const frame of frames) if (frame.preview.hasAttribute('srcdoc')) applyDesign(frame.preview.contentDocument);
+  }
+  function addControl(title,input) {
+    const label = document.createElement('label');
+    label.append(title,input); panel.append(label);
+    return label;
+  }
+  for (const axis of experiments.axes) {
+    const input = document.createElement('select');
+    for (const option of axis.options) input.add(new Option(option,option));
+    axes.set(axis.id,input); addControl(axis.label,input); input.onchange = refresh;
+  }
+  for (const param of parameters) {
+    const input = document.createElement('input'), value = document.createElement('output');
+    Object.assign(input,{type:'range',min:param.min,max:param.max,step:param.step,value:param.value});
+    sliders.set(param.id,input); addControl(param.label,input).append(value);
+    value.textContent = input.value+param.unit;
+    input.oninput = () => {value.textContent = input.value+param.unit; refresh();};
+  }
+  chooser.onchange = () => {
+    for (const [id,input] of axes) input.value = variants[chooser.value].values[id];
+    refresh();
+  };
+  const reset = document.createElement('button'), save = document.createElement('button');
+  reset.textContent = 'Reset design'; save.textContent = 'Save mix';
+  reset.onclick = () => {
+    for (const param of parameters) {
+      const input = sliders.get(param.id);
+      input.value = param.value;
+      input.nextElementSibling.textContent = input.value+param.unit;
+    }
+    chooser.selectedIndex = 0; chooser.onchange();
+  };
+  save.onclick = () => saveJSON('design-mix.json',configuration());
+  panel.append(reset,save);
+  $('tune').onclick = () => {
+    panel.hidden = !panel.hidden;
+    $('tune').setAttribute('aria-expanded',String(!panel.hidden));
+    picker.onchange();
+  };
+  chooser.onchange();
+}
+function source(key) {
+  return `<!doctype html><html lang="${board.lang}"><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; form-action 'none'; base-uri 'none'"><title>${key}</title><style>${board.css}</style><body>${board.scenes[key].body}</body></html>`;
+}
+const visible = new IntersectionObserver(changes => {
+  for (const {target,isIntersecting} of changes) {
+    const preview = target.firstElementChild;
+    if (isIntersecting) preview.srcdoc = source(target.dataset.key);
+    else preview.removeAttribute('srcdoc');
+  }
+}, {root:surface, rootMargin:'150px'});
+frames.forEach((frame,index) => {
+  const {key,view,x,y,width,height} = frame;
+  const [id,state] = key.split('.'), page = pages.get(id);
+  const box = document.createElement('div'), caption = document.createElement('span');
+  box.className = 'frame'; box.dataset.key = key; box.dataset.index = index;
+  box.style.cssText = `left:${x}px;top:${y}px;width:${width}px;height:${height}px`;
+  const title = `${page.name} / ${state} · ${view}`;
+  caption.textContent = width <= 440 ? `${state} · ${view}` : title;
+  const preview = document.createElement('iframe');
+  preview.setAttribute('sandbox','allow-same-origin'); preview.tabIndex = -1; preview.inert = true;
+  preview.title = title; preview.width = width; preview.height = height;
+  box.append(preview,caption); plane.append(box);
+  preview.onload = () => {
+    if (preview.hasAttribute('srcdoc')) applyDesign(preview.contentDocument);
+  };
+  visible.observe(box);
+  picker.add(new Option(`${title} · ${page.role}`, index));
+  Object.assign(frame,{page,box,preview});
+  frameIndex.set(`${key}/${view}`,index);
+  right = Math.max(right,x+width); bottom = Math.max(bottom,y+height);
+});
+if (experiments) setupExperiments();
+let dx = 0, dy = 0, zoom = 1, active;
+function paint() {
+  plane.style.transform = `translate(${dx}px,${dy}px) scale(${zoom})`;
+  plane.style.setProperty('--ring',`${2/zoom}px`);
+  plane.style.setProperty('--label',`${14/zoom}px`);
+  $('scale').textContent = `${+(zoom*100).toFixed(1)}%`;
+}
+function fit() {
+  zoom = Math.max(.001, Math.min(1,(surface.clientWidth-48)/right,(surface.clientHeight-48)/bottom));
+  dx = (surface.clientWidth-right*zoom)/2; dy = (surface.clientHeight-bottom*zoom)/2; paint();
+}
+function select(index) {
+  active?.box.classList.remove('active');
+  active = frames[index]; picker.selectedIndex = Number(index); active.box.classList.add('active');
+  $('info').textContent = `${frames.length} frames · ${active.page.role} · ${active.page.route} · ${active.width} × ${active.height}`;
+}
+function center(scale) {
+  zoom = scale; dx = surface.clientWidth/2 - (active.x+active.width/2)*zoom;
+  dy = surface.clientHeight/2 - (active.y+active.height/2)*zoom; paint();
+}
+function adjust(factor) {
+  const z = Math.min(3,Math.max(.001,zoom*factor));
+  dx += (surface.clientWidth/2-dx)*(1-z/zoom); dy += (surface.clientHeight/2-dy)*(1-z/zoom);
+  zoom = z; paint();
+}
+select(frames.findIndex(f => f.key === board.entries[0])); fit();
+window.addEventListener('resize',fit);
+$('fit').onclick = fit; $('actual').onclick = () => center(1);
+$('plus').onclick = () => adjust(1.25); $('minus').onclick = () => adjust(.8);
+picker.onchange = () => {
+  select(picker.selectedIndex);
+  center(Math.max(.01,Math.min(1,(surface.clientWidth-32)/active.width,(surface.clientHeight-96)/active.height)));
+};
+surface.onkeydown = event => {
+  const step = {ArrowLeft:[80,0],ArrowRight:[-80,0],ArrowUp:[0,80],ArrowDown:[0,-80]}[event.key];
+  if (step) { event.preventDefault(); dx += step[0]; dy += step[1]; paint(); }
+  if (event.ctrlKey || event.metaKey) return;
+  if (event.key === '+' || event.key === '=') adjust(1.25);
+  if (event.key === '-') adjust(.8);
+  if (event.key === 'Enter') play();
+};
+surface.onwheel = event => {
+  if (event.ctrlKey || event.metaKey) return;
+  event.preventDefault(); const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? surface.clientHeight : 1;
+  dx -= event.deltaX*unit; dy -= event.deltaY*unit; paint();
+};
+let drag;
+surface.onpointerdown = event => {
+  if (!event.isPrimary || event.button !== 0) return;
+  drag = {id:event.pointerId,x:event.clientX,y:event.clientY,dx,dy,box:event.target.closest('.frame')};
+  surface.setPointerCapture(event.pointerId);
+};
+surface.onpointermove = event => {
+  if (event.pointerId !== drag?.id) return;
+  const x = event.clientX-drag.x, y = event.clientY-drag.y;
+  if (!drag.moved && Math.hypot(x,y)<5) return;
+  drag.moved = true; surface.classList.add('drag'); dx = drag.dx+x; dy = drag.dy+y; paint();
+};
+surface.onpointerup = event => {
+  if (event.pointerId === drag?.id && !drag.moved && drag.box) {select(drag.box.dataset.index); play();}
+};
+surface.onlostpointercapture = event => {
+  if (event.pointerId === drag?.id) {drag = null; surface.classList.remove('drag');}
+};
+function jumpButton(key, view, panel) {
+  const button = document.createElement('button');
+  button.textContent = key;
+  button.onclick = () => {
+    panel.close();
+    picker.selectedIndex = frameIndex.get(`${key}/${view || active.view}`);
+    picker.onchange(); play();
+  };
+  return button;
+}
+const flow = $('flow');
+$('map').onclick = () => flow.showModal();
+for (const key of board.entries) $('starts').append(jumpButton(key,null,flow));
+for (const {from,to,label} of board.flows) {
+  const row = document.createElement('div'), edge = document.createElement('span');
+  row.className = 'branch'; edge.className = 'edge'; edge.textContent = label;
+  row.append(jumpButton(from,null,flow),edge,jumpButton(to,null,flow)); $('links').append(row);
+}
+if (!board.flows.length) $('links').textContent = 'No transitions in this board.';
+
+/*AUDIT_JS*/
+const report = $('report'), probe = $('probe');
+let run = 0;
+$('audit').onclick = () => {
+  const id = ++run, results = [];
+  report.showModal();
+  $('download').disabled = true;
+  $('results').replaceChildren();
+  function next() {
+    if (!report.open || id !== run) return;
+    const frame = frames[results.length];
+    if (!frame) {
+      probe.onload = null; probe.removeAttribute('srcdoc');
+      const issues = results.reduce((total,r) => total+r.findings.length,0);
+      $('progress').textContent = `${results.length} frames checked · ${issues} findings`;
+      $('download').disabled = false;
+      $('download').onclick = () => saveJSON('dom-audit.json',{design:configuration(),results});
+      return;
+    }
+    const {key,view,width,height} = frame;
+    $('progress').textContent = `Checking ${key} / ${view} (${results.length+1} of ${frames.length})`;
+    probe.width = width; probe.height = height;
+    probe.onload = async () => {
+      const doc = probe.contentDocument;
+      applyDesign(doc);
+      await doc.fonts.ready;
+      if (id !== run || !report.open) return;
+      const findings = auditDocument(doc,width <= 440);
+      results.push({key,view,findings});
+      if (findings.length) {
+        const item = document.createElement('li');
+        item.append(jumpButton(key,view,report),` ${view}: ${findings.join('; ')}`);
+        $('results').append(item);
+      }
+      next();
+    };
+    probe.srcdoc = source(key);
+  }
+  next();
+};
+report.onclose = () => {run++; probe.onload = null; probe.removeAttribute('srcdoc');};
+
+const session = new Map();
+function fields(root) {
+  return root.querySelectorAll('input[type="text"][name][data-store],input:not([type])[name][data-store],textarea[name][data-store],select:not([multiple])[name][data-store]');
+}
+function go(key) {
+  const scene = board.scenes[key];
+  $('current').textContent = `${key} · ${active.view}`;
+  player.onload = () => {
+    const doc = player.contentDocument;
+    applyDesign(doc);
+    for (const field of fields(doc)) if (session.has(field.name)) field.value = session.get(field.name);
+    for (const output of doc.querySelectorAll('[data-bind]')) {
+      if (session.has(output.dataset.bind)) output.textContent = session.get(output.dataset.bind);
+    }
+    function follow(event, control) {
+      event.preventDefault();
+      if (!scene.targets.includes(control.dataset.go)) return;
+      if (event.type === 'submit') for (const field of fields(control)) {
+        if (!field.matches(':disabled')) session.set(field.name,field.value);
+      }
+      if (control.hasAttribute('data-clear')) session.clear();
+      go(control.dataset.go);
+    }
+    doc.addEventListener('click',event => {
+      const button = event.target.closest('button[data-go]');
+      if (button) follow(event,button);
+    });
+    doc.addEventListener('submit',event => follow(event,event.target));
+    doc.addEventListener('keydown',event => {if (event.key === 'Escape') dialog.close();});
+    const heading = doc.querySelector('h1');
+    if (heading) {heading.tabIndex = -1; heading.focus({preventScroll:true});}
+  };
+  player.srcdoc = source(key);
+}
+function play() {
+  player.width = active.width; player.height = active.height;
+  session.clear(); dialog.showModal(); go(active.key);
+}
+$('play').onclick = play; $('reset').onclick = () => {session.clear(); go(active.key);};
+$('close').onclick = () => dialog.close();
+dialog.onclose = () => {session.clear(); player.onload = null; player.removeAttribute('srcdoc');};
+</script>
+</html>
