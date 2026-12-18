@@ -1,5 +1,5 @@
 ---
-source: "kaneo.lutfizain.my.id (Kaneo v2.50.0)"
+source: "Self-hosted Kaneo v2.50.0 reference instance"
 sdk_contract: "@kaneo/plugin-sdk/theme.css + @kaneo/plugin-sdk/ui"
 stack: "Tailwind CSS v4.3.3, Base UI (@base-ui/react, coss ui patterns with data-slot), Sonner toasts, Lucide React icons (stroke-width: 2)"
 fonts:

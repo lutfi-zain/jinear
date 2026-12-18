@@ -1,6 +1,6 @@
 # Kaneo Host Shell & Plugin Platform Inventory (`v2.50.0`)
 
-Captured from live inspection of `https://kaneo.lutfizain.my.id` (running Kaneo `v2.50.0` in dark mode at `1447x775`, plus CSS extraction across `:root` and `.dark`) and the official Kaneo plugin documentation (`https://kaneo.app/docs/core/plugins/{index,writing-plugins,reference}.md`). All workspace, project, task, and user identifiers below are sanitized.
+Captured from inspection of a self-hosted Kaneo `v2.50.0` reference instance (dark mode at `1447x775`, plus CSS extraction across `:root` and `.dark`) and the official Kaneo plugin documentation (`https://kaneo.app/docs/core/plugins/{index,writing-plugins,reference}.md`). All instance, workspace, project, task, and user identifiers below are sanitized.
 
 ---
 
@@ -46,7 +46,7 @@ All hooks come from `@kaneo/plugin-sdk/web`:
 - **Shared runtime modules (never bundled by plugin):** `react`, `react/jsx-runtime`, `react/jsx-dev-runtime`, `react-dom`, `@tanstack/react-query`. Always prefix React Query keys with your plugin ID (`[id, ...]`).
 
 ### Reference Case Study: Built-in `@kaneo/gantt` (`v0.1.0`)
-Observed live on `kaneo.lutfizain.my.id` (`/api/plugins/gantt/assets/index.css?v=0.1.0`):
+Observed on the reference Kaneo `v2.50.0` instance (`/api/plugins/gantt/assets/index.css?v=0.1.0`):
 1. **CSS Prefixing:** Uses Tailwind v4.3.3 with `gantt:` class prefix (`gantt:flex`, `gantt:border-border/80`, `gantt:bg-background/95`, `gantt:bg-muted/25`, `gantt:bg-primary/8`, `gantt:rounded-md`, `gantt:min-h-11` / `gantt:min-h-[44px]`).
 2. **Display Menu Integration:** Mounts `WeekStartControl` inside its `display` slot (`First day of the week`).
 3. **Honest Counts:** Uses `scope: "schedule"` + `countsTask` so the toolbar reports `0 tasks` when tasks have no start/due dates instead of misleadingly showing `5 tasks`.

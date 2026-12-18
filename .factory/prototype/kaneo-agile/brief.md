@@ -56,9 +56,9 @@ All schedule changes persist directly to Kaneo native `startDate` and `dueDate` 
    - **Half Day (`-0.5d`):** Morning/afternoon partial availability; leaves `0.5d` remaining capacity for that member.
    - **Workspace Holiday (`-1.0d` all members):** Workspace-wide public/company holiday affecting every member simultaneously (**auto-approved immediately**).
 2. **Simple 1-Step Approval (`Waiting Approval -> Approved / Rejected`):**
-   - **Default (Open Trust):** Any workspace member (`kaneo.guard.workspace("workspaceId", { workspace: ["read"] })`) can submit leave (`Waiting Approval`) AND 1-click approve/reject (`Approved` / `Rejected`) without configuring custom RBAC rules.
-   - **Optional Super Admin / Approver Lock (`settingsPanel`, guarded natively by `workspace:manage_settings`):** Workspace Admin/Owner can toggle **`Batasi Approver Cuti`** ON and select designated approvers (`approverUserIds` loaded from `GET /api/workspace/{workspaceId}/members` showing each member's Kaneo role). When ON, only designated approvers (plus Admin/Owner as safety fallback) can approve or reject requests.
-   - **Waiting vs Approved capacity impact:** `Waiting Approval` shows a subtle dashed amber **`WAITING`** indicator on Timeline & Dashboard **without deducting official capacity**. Once **`Approved`**, capacity deducts automatically and leave cells lock in.
+   - **Default (Open Trust):** Any task-updating workspace member (`kaneo.guard.workspace("workspaceId", { workspace: ["read"], task: ["update"] })`, keeping read-only `Viewer` roles blocked at `HTTP 403`) can submit leave (`Waiting Approval`) AND 1-click approve/reject (`Approved` / `Rejected`) without configuring custom RBAC rules.
+   - **Optional Super Admin / Approver Lock (`settingsPanel`, guarded natively by `workspace:manage_settings`):** Workspace Admin/Owner can toggle **`Restrict Leave Approvers`** (`Batasi Penyetuju Cuti`) ON and select designated approvers (`approverUserIds` loaded from `GET /api/workspace/{workspaceId}/members` showing each member's Kaneo role) atomically in `config:approvers`. When ON, only designated approvers (plus Admin/Owner as safety fallback) can approve or reject requests.
+   - **Waiting vs Approved capacity impact:** `Waiting Approval` shows a subtle dashed amber **`WAIT`** indicator on Timeline & Dashboard **without deducting official capacity**. Once **`Approved`**, capacity deducts automatically and leave cells lock in.
 3. **Four entry points:**
    - Bottom **Forecast Strip** in `agile-timeline`: click a member's date cell or `+ Catat Cuti` quick button.
    - **Antrean Cuti (`Waiting Approval`)** & **Team Capacity** section in `scrum-dashboard` (`pages`) with 1-click `Approve` / `Reject`.
@@ -66,10 +66,10 @@ All schedule changes persist directly to Kaneo native `startDate` and `dueDate` 
    - **Workspace Settings** (`settingsPanel`): configure default working days (`Mon–Fri`), default daily capacity (`1.0d/day`, `5.0d/week`), `Batasi Approver Cuti` toggle, Custom Field mirror toggle, and workspace-wide holidays.
 4. **Dynamic capacity formula & worked example:**
    - `effectiveDailyCap = (isNonWorkingDay || isWorkspaceHoliday) ? 0 : max(0, baseDailyCap - approvedLeaveDeduction)`
-   - **Worked example (`Kaneo Lab` · `MED` team in W52):** Baseline `5.0d/week`. When `Bima M.`'s **2 Full Day leaves** (`Mon 22` & `Tue 23`) become **`Approved`**, `Bima M.`'s effective W52 capacity shrinks from `5.0d` to **`3.0d`**. If `Bima M.` still has **`3.5d`** planned across W52, Forecast highlights **`3.5 / 3.0d (+0.5d Overload)`** in warning/destructive tint; meanwhile `Annisa S.`'s `Waiting Approval` leave on `Tue 23` displays an amber `WAITING` indicator while keeping `5.0d` capacity unchanged until approved.
-5. **Visual cues & non-blocking conflict guard:**
-   - Approved leave displays diagonal monochrome hatched cells (`--muted` / `--border` stripe pattern) labeled **`CUTI` (`0.0d`)** or **`CUTI ½` (`0.5d`)** across both the Timeline date grid and bottom member Forecast Strip; pending leave displays dashed amber **`WAITING`**.
-   - Dragging or resizing a task bar across an assignee's **`Approved`** leave day surfaces a non-blocking amber conflict prompt with two 1-click actions: **`Skip leave days`** (extends span past leave) or **`Keep anyway`**.
+   - **Worked example (`Kaneo Lab` · `MED` team in W52):** Baseline `5.0d/week`. When `Bima M.`'s **2 Full Day leaves** (`Mon 21` & `Tue 22`) become **`Approved`**, `Bima M.`'s effective W52 capacity shrinks from `5.0d` to **`3.0d`**. If `Bima M.` still has **`3.5d`** planned across W52, Forecast highlights **`3.5 / 3.0d (+0.5d Overload)`**; meanwhile `Annisa S.`'s `Waiting Approval` leave on `Tue 22` displays an amber `WAIT` indicator while keeping `5.0d` capacity unchanged until approved.
+5. **Visual cues & conflict guard:**
+   - Approved leave displays diagonal monochrome hatched cells (`--muted` / `--border` stripe pattern) labeled **`LEAVE` / `CUTI` (`0.0d`)** or **`HALF` / `CUTI ½` (`0.5d`)** across both the Timeline date grid and bottom member Forecast Strip; pending leave displays dashed amber **`WAIT`**.
+   - Dragging or resizing a task bar across an assignee's **`Approved`** `Full Day` leave or `Workspace Holiday` surfaces an overridable inline amber conflict prompt with two 1-click actions: **`Skip leave days`** (`Lewati hari cuti` — avoids blocked days) or **`Keep anyway`**.
 
 ---
 
@@ -117,7 +117,7 @@ All schedule changes persist directly to Kaneo native `startDate` and `dueDate` 
 
 - **Participant criteria and accommodations:** `1` Project Manager, `1` Scrum Master, and `1–2` Developers familiar with sprint/daily standups in an issue tracker; test keyboard navigation, light/dark preference, and `id-ID`/`en-US` clarity using anonymized fixtures (`Kaneo Lab`, `MED · Medical Record`, `Rama S.`, `Bima M.`, `Annisa S.`, `Dimas K.`).
 - **Consent and data handling:** Verbal/written session consent; run only against anonymized sandbox fixtures (zero production workspace IDs or real team logs).
-- **Start state, fixture and neutral scenario:** Pre-load project `MED · Medical Record` (`55` tasks across `4` Parent Stories including `MED-12`, `MED-13` + sub-tasks, `3` unscheduled items in tray, baseline `5.0d/week`, `Bima M.` with `2` Approved leave days logged on `Mon 22–Tue 23` and `Annisa S.` with `1` Waiting Approval request on `Tue 23`).
+- **Start state, fixture and neutral scenario:** Pre-load project `MED · Medical Record` (`55` tasks across `4` Parent Stories including `MED-12`, `MED-13` + sub-tasks, `3` unscheduled items in tray, baseline `5.0d/week`, `Bima M.` with `2` Approved leave days logged on `Mon 21–Tue 22` and `Annisa S.` with `1` Waiting Approval request on `Tue 22`).
   1. *PM/SM Planning task:* Find an unscheduled backlog item and schedule it onto `Bima M.` in W52, then resolve the `CUTI` drag-conflict prompt or overload warning cleanly.
   2. *SM Daily Standup + Approval task:* Approve `Annisa S.`'s pending leave request and verify W52 forecast updates immediately; log a `+0.5d` blocker note on `MED-19` for `Rama S.`.
   3. *Leave logging task:* Record a Half Day (`-0.5d`) leave for `Dimas K.` and check both Timeline and Mobile `390px` dashboard views.
