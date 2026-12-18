@@ -1,0 +1,44 @@
+[
+  {
+    "id": "project-tree",
+    "role": "PM / Scrum Master / Developer",
+    "route": "/dashboard/workspace/:workspaceId/project/:projectId/board#view=agile-tree",
+    "states": ["ready", "empty", "loading", "error"]
+  },
+  {
+    "id": "agile-timeline",
+    "role": "PM / Scrum Master / Developer",
+    "route": "/dashboard/workspace/:workspaceId/project/:projectId/board#view=agile-timeline",
+    "states": ["ready", "empty", "loading", "error", "dragging", "leave-conflict"]
+  },
+  {
+    "id": "scrum-dashboard",
+    "role": "PM / Scrum Master",
+    "route": "/dashboard/workspace/:workspaceId/plugins/kaneo-agile/dashboard",
+    "states": ["ready", "leave-queue", "empty", "loading", "error"]
+  },
+  {
+    "id": "task-effort-panel",
+    "role": "Developer / Scrum Master",
+    "route": "/dashboard/workspace/:workspaceId/project/:projectId/board?taskId=:taskId#panel=effort-log",
+    "states": ["ready", "empty", "loading", "error"]
+  },
+  {
+    "id": "daily-update-modal",
+    "role": "Developer / Scrum Master",
+    "route": "/dashboard/workspace/:workspaceId/project/:projectId/board#modal=daily-update",
+    "states": ["ready", "validation-error", "saving"]
+  },
+  {
+    "id": "timeoff-modal",
+    "role": "PM / Scrum Master / Developer",
+    "route": "/dashboard/workspace/:workspaceId/plugins/kaneo-agile#modal=timeoff",
+    "states": ["ready", "waiting-approval", "approved", "validation-error", "saving"]
+  },
+  {
+    "id": "plugin-settings",
+    "role": "Workspace Admin",
+    "route": "/dashboard/settings/workspace/plugins#plugin=kaneo-agile",
+    "states": ["ready", "loading", "error", "saving"]
+  }
+]

@@ -5,33 +5,43 @@ presets:
 
 schema: spec-driven
 
-# Project context (optional)
-# Add only constraints that should guide OpenSpec artifacts and workflows.
-# Include constraints an agent cannot infer by reading the code.
-# Keep general project documentation and discoverable codebase facts out.
-# Example:
-#   context: |
-#     Designs and tasks must cover Windows, macOS, and Linux
-#     Write all artifacts in Spanish
+context: |
+  Project scope: official-SDK Kaneo plugin (`@kaneo/plugin-sdk`, `engines.kaneo: ">=2.29.0 <3"`, verified on Kaneo `v2.50.0`) following the locked Hybrid Native-First Suite (`projectViews`: `agile-tree` and `agile-timeline` replacing `@kaneo/gantt`; `taskPanels`: `effort-log`; `pages`: `scrum-dashboard`; `settingsPanel`; `commands`).
+  Authoritative discovery baseline: `.factory/prototype/kaneo-agile/brief.md`, `.factory/prototype/kaneo-agile/scope.json`, `DESIGN.md`, `docs/kaneo-host-inventory.md`, and Doop canvas `kXDsJpdFE4`.
+  Hard boundaries:
+  - Never fork or patch Kaneo Core (do not try to move native `Board`/`List`/`Calendar` outside the `Display` popover or register custom tools on `/api/mcp`).
+  - Zero standalone companion MCP server in V1; Kaneo's built-in MCP reads mirrored Custom Fields and task relations, while plugin Hono routes (`/api/plugins/<id>/*`) stay Zod-validated and compatible with both browser sessions and `Authorization: Bearer $KANEO_API_KEY`.
+  - `kaneo.storage(workspaceId)` is the single source of truth for `Plan (d)`, `Actual (d)`, daily standup notes, blockers, and leave records; parent Story totals/spans are computed deterministically from child `subtask` relations (`GET /api/task-relation/project/{projectId}`). Optional one-way mirroring of total `Plan (d)` and `Actual (d)` into native `number` Custom Fields runs from the web entry via `useKaneoApi()` (`PluginServerContext` has no `kaneo.api` client).
+  - Direct Timeline drag/resize persists `startDate`/`dueDate` via `useUpdateTask()`, preserves `Plan (d)` by default with auto-spread daily load (auto-filling `Plan (d) = workingDays` only when scheduling an unestimated task), and never alters historical logged `Actual (d)` or standup notes.
+  - Leave / Time-off uses 1-step status (`Waiting Approval` -> `Approved` / `Rejected`) with Open Trust by default (`kaneo.guard.workspace("workspaceId", { workspace: ["read"] })`) plus an optional Workspace Admin lock (`Batasi Approver Cuti`, guarded by `workspace:manage_settings`) designating specific approvers (`Owner`/`Admin` fallback). `Waiting Approval` never deducts official capacity; `Workspace Holiday` auto-approves.
+  - Packaging & CSS isolation gates: keep runtime `dependencies` empty; never bundle shared host modules (`react`, `react/jsx-runtime`, `react/jsx-dev-runtime`, `react-dom`, `@tanstack/react-query`); isolate `./web` assets in their own public folder (e.g. `dist/web/`) with zero server code or secrets; prefix all Tailwind v4 utilities (`prefix(<pluginid>)`) with no preflight; consume `@kaneo/plugin-sdk/theme.css` tokens and `@kaneo/plugin-sdk/ui` primitives first (`useToast()` only, never mount a second `<Toaster />`); prefix React Query keys with the plugin ID; handle `project.moved` to migrate project-scoped storage.
+  - Privacy & isolation: never commit real instance hostnames, workspace/project/task IDs, credentials, or personal names in specs, fixtures, tests, or code (use anonymized fixtures only: `Kaneo Lab`, `MED`, `Rama S.`, `Bima M.`, `Annisa S.`, `Dimas K.`). Never mutate live Kaneo workspaces or legacy Doop canvas `mOc_2gW1Ay`.
 
-# Per-artifact rules (optional)
-# Add custom rules for specific artifacts.
-# Example:
-#   rules:
-#     proposal:
-#       - Keep proposals under 500 words
-#       - Always state what is out of scope
-#     tasks:
-#       - Break tasks into chunks of max 2 hours
+rules:
+  proposal:
+    - Explicitly list V1 exclusions (no Kaneo Core fork, no standalone companion MCP server, no multi-level HRIS approval chain).
+    - Reference the affected surface IDs from `.factory/prototype/kaneo-agile/scope.json` and Doop canvas `kXDsJpdFE4` for any UI-facing change.
+  specs:
+    - Cover every lifecycle state declared for affected surfaces in `.factory/prototype/kaneo-agile/scope.json` (`ready`, `empty`, `loading`, `error`, plus domain states such as `dragging`, `leave-conflict`, `waiting-approval`, `approved`, `leave-queue`).
+    - State exact `kaneo.guard.{workspace,project,task}` permission requirements, reserved path exclusions (`assets`, `data`, `workspace`, `webhooks`), and `project.moved` / `task.deleted` storage behavior for every route and key.
+    - Specify deterministic invariants for Story roll-up, effective daily/weekly capacity (`Full Day -1.0d`, `Half Day -0.5d`, `Workspace Holiday`, `Waiting Approval` non-deduction), and drag/resize `Plan (d)` preservation.
+    - Write all scenarios using anonymized fixtures only.
+  design:
+    - Verify every web hook, server helper, host route, and UI primitive against `docs/kaneo-host-inventory.md` and `DESIGN.md`; never assume undocumented host APIs or unfallback'd internal CSS variables (`--board-*`, `--chip-*`, `--priority-*`).
+    - Define `kaneo.storage(workspaceId)` key prefixes, Zod request/response schemas (for session and `KANEO_API_KEY` callers), and `[pluginId, ...]` React Query keys.
+    - Enforce Kaneo monochrome visual parity (`DESIGN.md`), light + dark theme switching (`@kaneo/plugin-sdk/theme.css`), `44x44px` coarse-pointer mobile targets (`390px`), `0ms` high-frequency view/keyboard switches, and reserved-height loading skeletons (zero CLS).
+  tasks:
+    - Order tasks by dependency (shared types/math/storage -> guarded server routes & event handlers -> web views/panels/settings -> build & QA) so each task is independently verifiable.
+    - Include verification tasks for `kaneo-plugin build` (prefixed CSS & clean `dist/web/` separation), unit tests for roll-up/capacity/drag-spread/leave logic, and desktop (`1440px`) + mobile (`390px`) + Light/Dark theme checks.
 
-# Per-operation guidance (optional)
-# Add advisory guidance for how apply and archive work should be conducted.
-# This is separate from artifact rules above.
-# Example:
-#   operations:
-#     apply:
-#       guidance:
-#         - Keep test summaries concise
-#     archive:
-#       guidance:
-#         - Summarize the archive outcome before finishing
+operations:
+  apply:
+    guidance:
+      - Check `DESIGN.md` and `docs/kaneo-host-inventory.md` before adding UI primitives, tokens, or host API calls; reuse `@kaneo/plugin-sdk/ui` and `useToast()`.
+      - Guard every plugin Hono route with `kaneo.guard.{workspace,project,task}` and validate inputs with Zod; never register routes under `assets`, `data`, `workspace`, or `webhooks`.
+      - Run relevant unit tests and `kaneo-plugin build` (once scaffolded) after edits and keep test/build summaries concise.
+      - Keep all code, fixtures, tests, and logs free of real instance IDs, secrets, and personal names.
+  archive:
+    guidance:
+      - Confirm `.factory/prototype/kaneo-agile/brief.md`, `.factory/prototype/kaneo-agile/scope.json`, `DESIGN.md`, and `docs/kaneo-host-inventory.md` remain aligned with archived specs.
+      - Verify no real instance identifiers, credentials, or stray debug artifacts remain before summarizing the archive outcome.
