@@ -128,3 +128,37 @@ Observed in `assets/index-Cv6OQ8LV.css` on Kaneo `v2.50.0`. These variables are 
   - Mobile **`390px` viewport** rendering and drawer/sheet responsive breakpoints.
   - Non-admin workspace member permission views (live session had Workspace + Admin access).
   - Exact sidebar ordering and styling of plugin-contributed **`pages`** (no installed plugin on the instance registered a `pages` slot).
+
+---
+
+## 7. Verified Host DTOs, Hook/Route Signatures & Compose Env Contracts (`b589f20c`)
+
+Verified against `usekaneo/kaneo` commit `b589f20c07c3c2ffcd3938d0abf93b3403dcef59` (`v2.50.0` baseline):
+
+### Verified `/api` Host DTOs (`useKaneoApi()`)
+- `GET /project?workspaceId=...&includeArchived=false` -> `{ id, workspaceId, slug, name, archivedAt, position }[]`
+- `GET /task/tasks/${projectId}?page=1&relatedPage=1&limit=100` -> `{ data: { id, workspaceId, columns, plannedTasks, archivedTasks }, pagination: { page, totalPages, relatedPage, relatedTotalPages } }` (`columns` holds active board column task lists; `plannedTasks` holds backlog/planned tasks; `relatedPage` paginates `plannedTasks`/`archivedTasks`)
+- `GET /task-relation/project/${projectId}` -> `{ id, sourceTaskId, targetTaskId, relationType, createdAt }[]` (for `relationType: "subtask"`, `sourceTaskId` = Parent Story and `targetTaskId` = Child Sub-task)
+- `GET /workspace/${workspaceId}/members` -> `{ id, name, email, image, role }[]` (`id` is `userId`; built-in roles: `"owner" | "admin" | "member" | "viewer"`)
+- `GET /workspace/${workspaceId}/capabilities` -> `Record<WorkspaceCapability, boolean>` (`manageSettings`, `updateProjects`, `updateTasks`)
+- Custom Fields:
+  - `GET /custom-field/project/${projectId}` -> `{ id, projectId, name, type, required, defaultValue, options, hiddenOptions, position, createdAt, updatedAt }[]`
+  - `POST /custom-field` (`{ projectId, name, type: "number" }`)
+  - `GET /custom-field/project/${projectId}/values` -> `{ id, taskId, fieldId, value: string | null, fieldName, fieldPosition, fieldType, fieldOptions }[]`
+  - `PUT /custom-field/value` (`{ taskId, fieldId, value }`)
+
+### Verified Web Hook & Server Signatures
+- `useProjectView()` -> `{ tasks, allTasks, isLoading, error }` (`tasks` is toolbar-filtered; `allTasks` is the unfiltered project task list matching `useTasks(projectId)`).
+- `PluginTask.status` maps to `column.slug` on `PluginProject.columns` (`{ id, name, slug, isFinal: boolean }`).
+- `useUpdateTask()` -> `(taskId: string, changes: TaskChanges) => Promise<void>`.
+- `usePreferences()` -> `{ weekStartsOn: 0 | 1 | 2 | 3 | 4 | 5 | 6 }`.
+- `useNavigate()` -> `(to: string) => void` (single string argument only).
+- `useOpenTask()` -> `(taskId: string) => void`.
+- `kaneo.storage(workspaceId)`: `MAX_LIST_LIMIT = 1000`, `MAX_KEY_LENGTH = 512`, `asc(key)` order, cursorless prefix scan, no DB transactions.
+- `kaneo.guard.task("taskId", ..., { projectParam: "projectId" })`: asserts `task.projectId === projectId` (`HTTP 404` on mismatch).
+- `PLUGIN_EVENT_NAMES`: includes `project.moved`, `task.moved`, `task.deleted`; no `project.deleted` event and no `kaneo.api` host client on `ServerContext`.
+
+### Local Sandbox Compose Env Contracts (`dev/local-kaneo/`)
+- Images: `postgres:16-alpine` + `ghcr.io/usekaneo/kaneo:nightly-b589f20`
+- Required environment variables: `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB`, `POSTGRES_HOST=postgres`, `AUTH_SECRET`, `KANEO_CLIENT_URL=http://127.0.0.1:5173`
+- Port & mount: `127.0.0.1:5173:5173`, mounting `./kaneo-project:/kaneo:ro` with `defineConfig({ official: { gantt: false }, plugins: [agile()] })` from `@kaneo/config`.

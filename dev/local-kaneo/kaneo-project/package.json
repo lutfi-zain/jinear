@@ -1,0 +1,14 @@
+{
+  "name": "kaneo-local-sandbox",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@kaneo/config": "file:./kaneo-config-0.1.0-b589f20c.tgz",
+    "@kaneo/plugin-sdk": "file:./kaneo-plugin-sdk-0.1.0-b589f20c.tgz",
+    "kaneo-plugin-agile": "file:./kaneo-plugin-agile-0.1.0.tgz"
+  },
+  "overrides": {
+    "@kaneo/config": "file:./kaneo-config-0.1.0-b589f20c.tgz",
+    "@kaneo/plugin-sdk": "file:./kaneo-plugin-sdk-0.1.0-b589f20c.tgz"
+  }
+}

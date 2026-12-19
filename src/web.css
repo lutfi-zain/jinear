@@ -1,0 +1,57 @@
+@import "tailwindcss/theme.css" prefix(agile);
+@import "tailwindcss/utilities.css" prefix(agile);
+@import "@kaneo/plugin-sdk/theme.css";
+
+.agile-hatch-leave {
+  background-image: repeating-linear-gradient(
+    -45deg,
+    transparent,
+    transparent 4px,
+    color-mix(in srgb, currentColor 12%, transparent) 4px,
+    color-mix(in srgb, currentColor 12%, transparent) 8px
+  );
+}
+
+.agile-press {
+  cursor: pointer;
+  touch-action: manipulation;
+  transition:
+    transform 150ms cubic-bezier(0.23, 1, 0.32, 1),
+    background-color 150ms ease,
+    border-color 150ms ease,
+    box-shadow 150ms ease;
+}
+
+.agile-press:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+@media (hover: hover) {
+  .agile-hover-row:hover {
+    background-color: color-mix(in oklab, var(--muted) 45%, transparent);
+  }
+  .agile-hover-cell:hover:not(:disabled) {
+    background-color: color-mix(in oklab, var(--muted) 55%, transparent);
+  }
+  .agile-hover-bar:hover {
+    border-color: color-mix(in oklab, var(--foreground) 35%, transparent);
+    box-shadow: 0 1px 3px color-mix(in oklab, var(--foreground) 8%, transparent);
+  }
+}
+
+@media (pointer: coarse) {
+  dialog input,
+  dialog select,
+  dialog textarea {
+    font-size: 16px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .agile-press {
+    transition: none;
+  }
+  .agile-press:active:not(:disabled) {
+    transform: none;
+  }
+}

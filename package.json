@@ -1,0 +1,70 @@
+{
+  "name": "kaneo-plugin-agile",
+  "version": "0.1.0",
+  "description": "Hybrid Native-First Agile Suite (Story Roll-ups, Man-days, Timeline & Forecast, Leave/Capacity, Scrum Dashboard) for Kaneo",
+  "license": "MIT",
+  "type": "module",
+  "keywords": [
+    "kaneo-plugin"
+  ],
+  "engines": {
+    "kaneo": ">=2.50.0 <3"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./server": "./dist/server.js",
+    "./web": "./dist/web/index.js"
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "kaneo-plugin build",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {},
+  "peerDependencies": {
+    "@tanstack/react-query": "^5.0.0",
+    "hono": "^4.0.0",
+    "react": "^19.0.0",
+    "vite": ">=7.0.0"
+  },
+  "peerDependenciesMeta": {
+    "@tanstack/react-query": { "optional": true },
+    "hono": { "optional": true },
+    "react": { "optional": true },
+    "vite": { "optional": true }
+  },
+  "devDependencies": {
+    "@kaneo/config": "file:./vendor/kaneo-config-0.1.0-b589f20c.tgz",
+    "@kaneo/plugin-sdk": "file:./vendor/kaneo-plugin-sdk-0.1.0-b589f20c.tgz",
+    "@tailwindcss/vite": "^4.1.0",
+    "@tanstack/react-query": "^5.90.0",
+    "@testing-library/react": "^16.3.0",
+    "@types/node": "^22.15.0",
+    "@types/react": "^19.1.0",
+    "@types/react-dom": "^19.1.0",
+    "@vitejs/plugin-react": "^5.0.0",
+    "hono": "^4.12.0",
+    "jsdom": "^26.1.0",
+    "lucide-react": "^0.577.0",
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0",
+    "tailwindcss": "^4.1.0",
+    "typescript": "^5.8.3",
+    "vite": "^7.0.0",
+    "vitest": "^3.2.0",
+    "zod": "^3.24.2"
+  },
+  "overrides": {
+    "@kaneo/config": "file:./vendor/kaneo-config-0.1.0-b589f20c.tgz",
+    "@kaneo/plugin-sdk": "file:./vendor/kaneo-plugin-sdk-0.1.0-b589f20c.tgz"
+  }
+}

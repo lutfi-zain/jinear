@@ -1,0 +1,8 @@
+node_modules/
+dist/
+coverage/
+.env
+dev/local-kaneo/.env
+dev/local-kaneo/kaneo-project/node_modules/
+dev/local-kaneo/kaneo-project/*.tgz
+dev/local-kaneo/kaneo-project/package-lock.json

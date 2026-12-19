@@ -1,0 +1,30 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-kaneo}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-kaneo_local_dev}
+      POSTGRES_DB: ${POSTGRES_DB:-kaneo}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-kaneo} -d ${POSTGRES_DB:-kaneo}"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  kaneo:
+    image: ghcr.io/usekaneo/kaneo:nightly-b589f20
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:5173:5173"
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-kaneo}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-kaneo_local_dev}
+      POSTGRES_DB: ${POSTGRES_DB:-kaneo}
+      POSTGRES_HOST: postgres
+      AUTH_SECRET: ${AUTH_SECRET:-local-dev-auth-secret-change-in-prod-32chars}
+      KANEO_CLIENT_URL: ${KANEO_CLIENT_URL:-http://127.0.0.1:5173}
+      KANEO_CONFIG: /kaneo/kaneo.config.ts
+    volumes:
+      - ./kaneo-project:/kaneo:ro
