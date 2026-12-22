@@ -1,122 +1,60 @@
 import { Badge, Button, Skeleton } from "@kaneo/plugin-sdk/ui";
 import {
   useCurrentUser,
-  useKaneoApi,
   useNavigate,
   usePlugin,
-  usePluginApi,
   usePreferences,
   useT,
   useToast,
-  type PluginProjectColumn,
-  type PluginTask,
   type WorkspacePageProps,
 } from "@kaneo/plugin-sdk/web";
-import { useQuery } from "@tanstack/react-query";
 import { useEffect, useMemo, useState } from "react";
+import { resolveRelativeWindow } from "../../shared/aql.js";
 import { computeDayEffectiveCapacity, distributePlanDaysOverSpan } from "../../shared/capacity.js";
 import {
   addDaysUtc,
   eachDayUtc,
+  isValidCalendarDate,
   normalizeTaskDates,
   startOfWeekUtc,
   todayLocal,
 } from "../../shared/dates.js";
+import { normalizeLabelName, type PivotTaskInput } from "../../shared/pivot.js";
 import {
   computeStoryRollups,
   computeTaskActualDays,
   isTaskLatestBlockerActive,
+  normalizeTaskWorklogs,
   roundCentiDays,
-  type TaskRelationDTO,
 } from "../../shared/rollup.js";
-import { PLUGIN_ID, sanitizeAgileSettings, type TaskEffortDocument } from "../../shared/schemas.js";
+import { sanitizeAgileSettings } from "../../shared/schemas.js";
 import {
-  fetchProjectSummaryWithBatch,
+  INITIAL_WORKSPACE_PROJECT_BATCH,
   useAgileMutations,
+  useDashboardLayouts,
+  useSavedQueries,
   useTimeoffData,
+  useVisualizations,
   useWorkspaceCapabilities,
+  useWorkspaceLabels,
   useWorkspaceMembers,
+  useWorkspaceProjectBundles,
 } from "../hooks/use-agile-queries.js";
-import { TimeoffModal } from "./timeoff-modal.js";
+import {
+  ElementorDashboardCanvas,
+  type DashboardOperationalMetrics,
+} from "./elementor-dashboard-canvas.js";
+import { DateRangePicker } from "./date-picker.js";
+import { QueriesLibraryTab } from "./queries-library-tab.js";
+import { VisualizationsLibraryTab } from "./visualizations-library-tab.js";
 
-const INITIAL_PROJECT_CAP = 25;
-const PROJECT_BUNDLE_CONCURRENCY = 4;
-
-type WorkspaceProjectListDTO = {
-  id: string;
-  workspaceId: string;
-  slug: string;
-  name: string;
-  archivedAt: string | null;
-  position: number;
-};
-
-type ProjectTasksPageDTO = {
-  data: {
-    id: string;
-    workspaceId: string;
-    columns?: Array<PluginProjectColumn & { tasks?: PluginTask[] }>;
-    plannedTasks?: PluginTask[];
-  };
-  pagination?: {
-    page: number;
-    totalPages: number;
-    relatedPage: number;
-    relatedTotalPages: number;
-  };
-};
-
-type HydratedProjectBundle = {
-  project: WorkspaceProjectListDTO;
-  tasks: PluginTask[];
-  relations: TaskRelationDTO[];
-  effortByTaskId: Record<string, TaskEffortDocument>;
-  finalStatusSlugs: Set<string>;
-};
-
-async function fetchAllProjectTasks(
-  kaneoApi: ReturnType<typeof useKaneoApi>,
-  projectId: string,
-): Promise<{ tasks: PluginTask[]; finalStatusSlugs: Set<string> }> {
-  const seen = new Map<string, PluginTask>();
-  const finalStatusSlugs = new Set<string>();
-  let page = 1;
-  let totalPages = 1;
-  let relatedPage = 1;
-  let relatedTotalPages = 1;
-
-  while (page <= totalPages || relatedPage <= relatedTotalPages) {
-    const res = await kaneoApi.get<ProjectTasksPageDTO>(
-      `/task/tasks/${projectId}?page=${Math.min(page, totalPages)}&relatedPage=${Math.min(
-        relatedPage,
-        relatedTotalPages,
-      )}&limit=100`,
-    );
-    for (const col of res.data?.columns ?? []) {
-      if (col.isFinal) finalStatusSlugs.add(col.slug);
-      for (const task of col.tasks ?? []) {
-        seen.set(task.id, task);
-      }
-    }
-    for (const task of res.data?.plannedTasks ?? []) {
-      seen.set(task.id, task);
-    }
-    totalPages = res.pagination?.totalPages ?? 1;
-    relatedTotalPages = res.pagination?.relatedTotalPages ?? 1;
-    if (page >= totalPages && relatedPage >= relatedTotalPages) break;
-    if (page < totalPages) page += 1;
-    if (relatedPage < relatedTotalPages) relatedPage += 1;
-  }
-
-  return { tasks: [...seen.values()], finalStatusSlugs };
-}
+type DashboardSubmenuTab = "layouts" | "queries" | "visualizations";
+type DashboardDatePreset = "all" | "this_week" | "this_month" | "this_quarter" | "this_year" | "custom";
 
 export function ScrumDashboardPage({ workspaceId }: WorkspacePageProps) {
   const t = useT();
   const toast = useToast();
   const navigate = useNavigate();
-  const kaneoApi = useKaneoApi();
-  const pluginApi = usePluginApi();
   const plugin = usePlugin();
   const prefs = usePreferences();
   const currentUser = useCurrentUser();
@@ -125,12 +63,52 @@ export function ScrumDashboardPage({ workspaceId }: WorkspacePageProps) {
   const localToday = todayLocal();
   const weekStart = startOfWeekUtc(localToday, prefs.weekStartsOn);
   const weekEnd = addDaysUtc(weekStart, 6);
-  const weekDays = useMemo(() => eachDayUtc(weekStart, weekEnd), [weekStart, weekEnd]);
 
-  const [projectLimit, setProjectLimit] = useState(INITIAL_PROJECT_CAP);
-  const [timeoffOpen, setTimeoffOpen] = useState(false);
+  const [activeTab, setActiveTab] = useState<DashboardSubmenuTab>("layouts");
+  const [projectLimit, setProjectLimit] = useState(INITIAL_WORKSPACE_PROJECT_BATCH);
+  const [datePreset, setDatePreset] = useState<DashboardDatePreset>("all");
+  const [customDateRange, setCustomDateRange] = useState<{ from: string; to: string }>({
+    from: "",
+    to: "",
+  });
 
-  // Strip ?notice=select-project once on mount
+  const globalDateRange = useMemo(() => {
+    if (datePreset === "this_week") {
+      return { from: weekStart, to: weekEnd, label: "This week", isFiltered: true };
+    }
+    if (datePreset === "this_month" || datePreset === "this_quarter" || datePreset === "this_year") {
+      const r = resolveRelativeWindow(datePreset, localToday);
+      const label =
+        datePreset === "this_month"
+          ? "This month"
+          : datePreset === "this_quarter"
+            ? "This quarter"
+            : "This year";
+      return { from: r.from, to: r.to, label, isFiltered: true };
+    }
+    if (
+      datePreset === "custom" &&
+      isValidCalendarDate(customDateRange.from) &&
+      isValidCalendarDate(customDateRange.to) &&
+      customDateRange.from <= customDateRange.to
+    ) {
+      return {
+        from: customDateRange.from,
+        to: customDateRange.to,
+        label: `${customDateRange.from} → ${customDateRange.to}`,
+        isFiltered: true,
+      };
+    }
+    return { from: null, to: null, label: "All time", isFiltered: false };
+  }, [datePreset, customDateRange.from, customDateRange.to, weekStart, weekEnd, localToday]);
+
+  const opsWindowFrom = globalDateRange.from ?? weekStart;
+  const opsWindowTo = globalDateRange.to ?? weekEnd;
+  const opsDays = useMemo(
+    () => eachDayUtc(opsWindowFrom, opsWindowTo),
+    [opsWindowFrom, opsWindowTo],
+  );
+
   useEffect(() => {
     if (typeof window === "undefined") return;
     const params = new URLSearchParams(window.location.search);
@@ -142,73 +120,79 @@ export function ScrumDashboardPage({ workspaceId }: WorkspacePageProps) {
 
   const membersQuery = useWorkspaceMembers(workspaceId);
   const capsQuery = useWorkspaceCapabilities(workspaceId);
-  const timeoffQuery = useTimeoffData(workspaceId, weekStart, weekEnd);
-
-  const dashboardQuery = useQuery({
-    queryKey: [PLUGIN_ID, "dashboard", workspaceId, projectLimit],
-    queryFn: async () => {
-      const projects = await kaneoApi.get<WorkspaceProjectListDTO[]>(
-        `/project?workspaceId=${workspaceId}&includeArchived=false`,
-      );
-      const activeProjects = projects.filter((p) => !p.archivedAt);
-      const targetProjects = activeProjects.slice(0, projectLimit);
-      const bundles: HydratedProjectBundle[] = [];
-      let failedCount = 0;
-
-      for (let i = 0; i < targetProjects.length; i += PROJECT_BUNDLE_CONCURRENCY) {
-        const chunk = targetProjects.slice(i, i + PROJECT_BUNDLE_CONCURRENCY);
-        const settled = await Promise.allSettled(
-          chunk.map(async (project): Promise<HydratedProjectBundle> => {
-            const [{ tasks, finalStatusSlugs }, relations] = await Promise.all([
-              fetchAllProjectTasks(kaneoApi, project.id),
-              kaneoApi.get<TaskRelationDTO[]>(`/task-relation/project/${project.id}`),
-            ]);
-            const summary = await fetchProjectSummaryWithBatch(
-              pluginApi,
-              project.id,
-              tasks.map((item) => item.id),
-            );
-            return {
-              project,
-              tasks,
-              relations,
-              effortByTaskId: summary.tasks,
-              finalStatusSlugs,
-            };
-          }),
-        );
-        for (const item of settled) {
-          if (item.status === "fulfilled") bundles.push(item.value);
-          else failedCount += 1;
-        }
-      }
-
-      return {
-        totalActiveProjects: activeProjects.length,
-        bundles,
-        failedProjectCount: failedCount,
-      };
-    },
-    enabled: Boolean(workspaceId),
-  });
+  const labelsQuery = useWorkspaceLabels(workspaceId);
+  const savedQueriesQuery = useSavedQueries(workspaceId);
+  const visualizationsQuery = useVisualizations(workspaceId);
+  const dashboardsQuery = useDashboardLayouts(workspaceId);
+  const bundles = useWorkspaceProjectBundles(workspaceId, projectLimit);
+  const operationalTimeoffQuery = useTimeoffData(workspaceId, opsWindowFrom, opsWindowTo);
 
   const mutations = useAgileMutations({ workspaceId });
   const canUpdateTasks = Boolean(capsQuery.data?.updateTasks);
   const canManageSettings = Boolean(capsQuery.data?.manageSettings);
 
   const members = membersQuery.data ?? [];
-  const nonViewerMembers = members.filter((m) => m.role !== "viewer");
-  const leaves = timeoffQuery.data?.entries ?? [];
-  const holidays = timeoffQuery.data?.holidays ?? [];
-  const restrictLeaveApprovers = Boolean(timeoffQuery.data?.restrictLeaveApprovers);
-  const approverUserIds = timeoffQuery.data?.approverUserIds ?? [];
+  const nonViewerMembers = useMemo(() => members.filter((m) => m.role !== "viewer"), [members]);
+  const workspaceLabels = labelsQuery.data?.labels ?? [];
+  const savedQueries = savedQueriesQuery.data?.queries ?? [];
+  const visualizations = visualizationsQuery.data?.visualizations ?? [];
+  const dashboards = dashboardsQuery.data?.dashboards ?? [];
+
+  const operationalLeaves = operationalTimeoffQuery.data?.entries ?? [];
+  const operationalHolidays = operationalTimeoffQuery.data?.holidays ?? [];
+  const restrictLeaveApprovers = Boolean(operationalTimeoffQuery.data?.restrictLeaveApprovers);
+  const approverUserIds = operationalTimeoffQuery.data?.approverUserIds ?? [];
   const isAuthorizedApprover =
     !restrictLeaveApprovers ||
     canManageSettings ||
     (currentUser !== null && approverUserIds.includes(currentUser.id));
 
-  const metrics = useMemo(() => {
-    const bundles = dashboardQuery.data?.bundles ?? [];
+  const labelChoices = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const lbl of workspaceLabels) {
+      const key = normalizeLabelName(lbl.name);
+      if (!key) continue;
+      if (!map.has(key) || lbl.taskId === null) {
+        map.set(key, lbl.name.trim());
+      }
+    }
+    return Array.from(map.entries())
+      .map(([key, display]) => ({ key, display }))
+      .sort((a, b) => a.display.localeCompare(b.display));
+  }, [workspaceLabels]);
+
+  const pivotProjects = useMemo(
+    () =>
+      bundles.loadedProjects.map((p) => ({
+        id: p.id,
+        slug: p.slug,
+        name: p.name,
+      })),
+    [bundles.loadedProjects],
+  );
+
+  const pivotTasks = useMemo<PivotTaskInput[]>(() => {
+    const list: PivotTaskInput[] = [];
+    for (const b of bundles.bundles) {
+      for (const task of b.tasks) {
+        list.push({
+          id: task.id,
+          projectId: task.projectId,
+          number: task.number,
+          title: task.title,
+          status: task.status,
+          isFinalStatus: b.finalStatusSlugs.has(task.status),
+          archivedAt: null,
+          assigneeId: task.assigneeId,
+          startDate: task.startDate,
+          dueDate: task.dueDate,
+        });
+      }
+    }
+    return list;
+  }, [bundles.bundles]);
+
+  const metrics = useMemo<DashboardOperationalMetrics>(() => {
     const seenStoryLeaves = new Set<string>();
     const seenAllLeaves = new Set<string>();
 
@@ -216,29 +200,15 @@ export function ScrumDashboardPage({ workspaceId }: WorkspacePageProps) {
     let storyTotal = 0;
     let totalPlanDays = 0;
     let totalActualDays = 0;
+    let totalRemainingDays = 0;
     let unassignedLoad = 0;
 
     const memberWeeklyLoad = new Map<string, number>();
     const memberDailyLoad = new Map<string, Map<string, number>>();
-    const activeBlockers: Array<{
-      projectId: string;
-      projectName: string;
-      task: PluginTask;
-      note: string;
-      actualDays: number;
-      planDays: number;
-    }> = [];
-    const storyHealth: Array<{
-      projectId: string;
-      story: PluginTask;
-      completedCount: number;
-      totalCount: number;
-      planDays: number;
-      actualDays: number;
-    }> = [];
-    const rebalanceLinks = new Map<string, string>();
+    const activeBlockers: DashboardOperationalMetrics["activeBlockers"] = [];
+    const storyHealth: DashboardOperationalMetrics["storyHealth"] = [];
 
-    for (const bundle of bundles) {
+    for (const bundle of bundles.bundles) {
       const rollups = computeStoryRollups({
         allTasks: bundle.tasks,
         relations: bundle.relations,
@@ -247,52 +217,119 @@ export function ScrumDashboardPage({ workspaceId }: WorkspacePageProps) {
         todayDate: localToday,
       });
 
-      for (const ps of rollups.parentStories) {
-        storyHealth.push({
-          projectId: bundle.project.id,
-          story: ps.story,
-          completedCount: ps.rollup.completedCount,
-          totalCount: ps.rollup.totalCount,
-          planDays: ps.rollup.planDays,
-          actualDays: ps.rollup.actualDays,
-        });
-      }
+      const filterFrom = globalDateRange.from;
+      const filterTo = globalDateRange.to;
+      const inRange = (d: string) =>
+        (!filterFrom || d >= filterFrom) && (!filterTo || d <= filterTo);
+      const taskOverlapsRange = (task: (typeof bundle.tasks)[number], normalized: ReturnType<typeof normalizeTaskWorklogs>) => {
+        if (!globalDateRange.isFiltered) return true;
+        const norm = normalizeTaskDates(task);
+        if (norm && (!filterTo || norm.startDate <= filterTo) && (!filterFrom || norm.dueDate >= filterFrom)) {
+          return true;
+        }
+        return Object.keys(normalized).some((d) => inRange(d));
+      };
 
       const taskMap = new Map(bundle.tasks.map((item) => [item.id, item]));
 
+      for (const ps of rollups.parentStories) {
+        const childLeaves = ps.children
+          .map((c) => c.story)
+          .filter((child) => !bundle.relations.some((r) => r.sourceTaskId === child.id && r.relationType === "subtask"));
+        const relevantChildren = globalDateRange.isFiltered
+          ? childLeaves.filter((child) =>
+              taskOverlapsRange(child, normalizeTaskWorklogs(bundle.effortByTaskId[child.id])),
+            )
+          : childLeaves;
+        if (globalDateRange.isFiltered && relevantChildren.length === 0) continue;
+
+        if (!globalDateRange.isFiltered) {
+          storyHealth.push({
+            projectId: bundle.project.id,
+            story: ps.story,
+            completedCount: ps.rollup.completedCount,
+            totalCount: ps.rollup.totalCount,
+            planDays: ps.rollup.planDays,
+            actualDays: ps.rollup.actualDays,
+          });
+        } else {
+          let pSum = 0;
+          let aSum = 0;
+          let doneSum = 0;
+          for (const child of relevantChildren) {
+            const cDoc = bundle.effortByTaskId[child.id];
+            const cWl = normalizeTaskWorklogs(cDoc);
+            if (bundle.finalStatusSlugs.has(child.status)) doneSum += 1;
+            const cNorm = normalizeTaskDates(child);
+            if (cNorm && cDoc && cDoc.planDays > 0) {
+              const dist = distributePlanDaysOverSpan({
+                planDays: cDoc.planDays,
+                startDate: cNorm.startDate,
+                dueDate: cNorm.dueDate,
+                assigneeId: child.assigneeId,
+                workingDays: settings.workingDays,
+                dailyCapacityDays: settings.dailyCapacityDays,
+                leaves: operationalLeaves,
+                holidays: operationalHolidays,
+              });
+              for (const d of opsDays) pSum += dist[d] ?? 0;
+            }
+            for (const [d, byUser] of Object.entries(cWl)) {
+              if (!inRange(d)) continue;
+              for (const e of Object.values(byUser)) aSum += e.actualDays;
+            }
+          }
+          storyHealth.push({
+            projectId: bundle.project.id,
+            story: ps.story,
+            completedCount: doneSum,
+            totalCount: relevantChildren.length,
+            planDays: roundCentiDays(pSum),
+            actualDays: roundCentiDays(aSum),
+          });
+        }
+      }
+
       for (const leafId of rollups.storyLeafTaskIds) {
         if (seenStoryLeaves.has(leafId)) continue;
-        seenStoryLeaves.add(leafId);
         const task = taskMap.get(leafId);
         if (!task) continue;
+        if (
+          globalDateRange.isFiltered &&
+          !taskOverlapsRange(task, normalizeTaskWorklogs(bundle.effortByTaskId[leafId]))
+        ) {
+          continue;
+        }
+        seenStoryLeaves.add(leafId);
         storyTotal += 1;
         if (bundle.finalStatusSlugs.has(task.status)) storyCompleted += 1;
       }
 
       for (const leafId of rollups.allLeafTaskIds) {
         if (seenAllLeaves.has(leafId)) continue;
-        seenAllLeaves.add(leafId);
         const task = taskMap.get(leafId);
         if (!task) continue;
         const doc = bundle.effortByTaskId[leafId];
-        const isFinal = bundle.finalStatusSlugs.has(task.status);
-        totalPlanDays += doc?.planDays ?? 0;
-        totalActualDays += computeTaskActualDays(doc);
+        const normalized = normalizeTaskWorklogs(doc);
+        const overlaps = taskOverlapsRange(task, normalized);
+        if (globalDateRange.isFiltered && !overlaps) continue;
+        seenAllLeaves.add(leafId);
 
-        if (isTaskLatestBlockerActive(doc, isFinal, localToday)) {
-          const latestEntry = Object.entries(doc?.dailyLogs ?? {})
-            .filter(([d]) => d <= localToday)
-            .sort(([a], [b]) => b.localeCompare(a))[0]?.[1];
-          activeBlockers.push({
-            projectId: bundle.project.id,
-            projectName: bundle.project.name,
-            task,
-            note: latestEntry?.note ?? "",
-            actualDays: computeTaskActualDays(doc),
-            planDays: doc?.planDays ?? 0,
-          });
+        const isFinal = bundle.finalStatusSlugs.has(task.status);
+        const allTimeActual = computeTaskActualDays(doc);
+        const allTimePlan = doc?.planDays ?? 0;
+
+        let windowActual = allTimeActual;
+        if (globalDateRange.isFiltered) {
+          windowActual = 0;
+          for (const [d, byUser] of Object.entries(normalized)) {
+            if (!inRange(d)) continue;
+            for (const e of Object.values(byUser)) windowActual += e.actualDays;
+          }
+          windowActual = roundCentiDays(windowActual);
         }
 
+        let periodPlan = allTimePlan;
         const norm = normalizeTaskDates(task);
         if (norm && doc && doc.planDays > 0) {
           const dist = distributePlanDaysOverSpan({
@@ -302,18 +339,19 @@ export function ScrumDashboardPage({ workspaceId }: WorkspacePageProps) {
             assigneeId: task.assigneeId,
             workingDays: settings.workingDays,
             dailyCapacityDays: settings.dailyCapacityDays,
-            leaves,
-            holidays,
+            leaves: operationalLeaves,
+            holidays: operationalHolidays,
           });
-          for (const d of weekDays) {
+          if (globalDateRange.isFiltered) {
+            periodPlan = 0;
+            for (const d of opsDays) periodPlan += dist[d] ?? 0;
+            periodPlan = roundCentiDays(periodPlan);
+          }
+          for (const d of opsDays) {
             const load = dist[d] ?? 0;
             if (load <= 0) continue;
             if (!task.assigneeId) {
               unassignedLoad += load;
-              rebalanceLinks.set(
-                bundle.project.id,
-                `/dashboard/workspace/${workspaceId}/project/${bundle.project.id}/plugin/${plugin.id}/agile-timeline`,
-              );
             } else {
               memberWeeklyLoad.set(
                 task.assigneeId,
@@ -324,6 +362,36 @@ export function ScrumDashboardPage({ workspaceId }: WorkspacePageProps) {
               memberDailyLoad.set(task.assigneeId, byDay);
             }
           }
+        } else if (globalDateRange.isFiltered) {
+          periodPlan = 0;
+        }
+
+        totalPlanDays += periodPlan;
+        totalActualDays += windowActual;
+        if (!isFinal) {
+          totalRemainingDays += Math.max(
+            0,
+            globalDateRange.isFiltered ? periodPlan - windowActual : allTimePlan - allTimeActual,
+          );
+        }
+
+        if (isTaskLatestBlockerActive(doc, isFinal, localToday)) {
+          const latestDate = Object.keys(normalized)
+            .filter((d) => d <= localToday)
+            .sort((a, b) => b.localeCompare(a))[0];
+          if (latestDate && (!globalDateRange.isFiltered || inRange(latestDate))) {
+            const blockerNotes = Object.values(normalized[latestDate] ?? {})
+              .filter((e) => e.isBlocker && e.note.trim().length > 0)
+              .map((e) => e.note.trim());
+            activeBlockers.push({
+              projectId: bundle.project.id,
+              projectName: bundle.project.name,
+              task,
+              note: blockerNotes.join(" · "),
+              actualDays: windowActual,
+              planDays: periodPlan,
+            });
+          }
         }
       }
     }
@@ -332,71 +400,84 @@ export function ScrumDashboardPage({ workspaceId }: WorkspacePageProps) {
       let weeklyCap = 0;
       let dailyOverloaded = false;
       const byDay = memberDailyLoad.get(m.id);
-      for (const d of weekDays) {
+      for (const d of opsDays) {
         const cap = computeDayEffectiveCapacity({
           date: d,
           workingDays: settings.workingDays,
           dailyCapacityDays: settings.dailyCapacityDays,
           assigneeId: m.id,
-          leaves,
-          holidays,
+          leaves: operationalLeaves,
+          holidays: operationalHolidays,
         });
         weeklyCap += cap;
         if ((byDay?.get(d) ?? 0) > cap) dailyOverloaded = true;
       }
       weeklyCap = roundCentiDays(weeklyCap);
       const weeklyLoad = roundCentiDays(memberWeeklyLoad.get(m.id) ?? 0);
-      const overloaded = weeklyLoad > weeklyCap || dailyOverloaded;
       return {
         member: m,
         weeklyCap,
         weeklyLoad,
         freeBuffer: roundCentiDays(Math.max(0, weeklyCap - weeklyLoad)),
-        overloaded,
+        overloaded: weeklyLoad > weeklyCap || dailyOverloaded,
       };
     });
 
-    const totalWeeklyCap = roundCentiDays(
-      memberSummaries.reduce((acc, s) => acc + s.weeklyCap, 0),
-    );
-    const totalWeeklyAssigned = roundCentiDays(
-      memberSummaries.reduce((acc, s) => acc + s.weeklyLoad, 0),
-    );
-    const overloadedMembers = memberSummaries.filter((s) => s.overloaded).length;
-    const waitingLeaves = leaves.filter((l) => l.status === "waiting_approval");
+    let totalWeeklyTimeoff = 0;
+    for (const lv of operationalLeaves) {
+      if (lv.status !== "approved") continue;
+      for (const d of opsDays) {
+        if (lv.startDate <= d && lv.endDate >= d) {
+          totalWeeklyTimeoff += lv.kind === "half_day" ? 0.5 : 1;
+        }
+      }
+    }
 
     return {
       storyCompleted,
       storyTotal,
       totalPlanDays: roundCentiDays(totalPlanDays),
       totalActualDays: roundCentiDays(totalActualDays),
-      totalWeeklyCap,
-      totalWeeklyAssigned,
+      totalRemainingDays: roundCentiDays(totalRemainingDays),
+      totalWeeklyCap: roundCentiDays(memberSummaries.reduce((acc, s) => acc + s.weeklyCap, 0)),
+      totalWeeklyAssigned: roundCentiDays(
+        memberSummaries.reduce((acc, s) => acc + s.weeklyLoad, 0),
+      ),
+      totalWeeklyTimeoff: roundCentiDays(totalWeeklyTimeoff),
       unassignedLoad: roundCentiDays(unassignedLoad),
-      overloadedMembers,
-      waitingLeaves,
+      overloadedMembers: memberSummaries.filter((s) => s.overloaded).length,
+      waitingLeaves: operationalLeaves.filter((l) => l.status === "waiting_approval"),
       activeBlockers,
       storyHealth,
       memberSummaries,
-      rebalanceUrls: [...rebalanceLinks.values()],
       totalLeafTasks: seenAllLeaves.size,
+      periodLabel: globalDateRange.isFiltered
+        ? globalDateRange.label
+        : `This week (${weekStart} → ${weekEnd})`,
+      isDateFiltered: globalDateRange.isFiltered,
     };
   }, [
-    dashboardQuery.data,
+    bundles.bundles,
     localToday,
     settings.workingDays,
     settings.dailyCapacityDays,
-    leaves,
-    holidays,
-    weekDays,
+    operationalLeaves,
+    operationalHolidays,
+    opsDays,
+    globalDateRange,
+    weekStart,
+    weekEnd,
     nonViewerMembers,
-    workspaceId,
   ]);
 
-  if (dashboardQuery.isLoading || timeoffQuery.isLoading || membersQuery.isLoading) {
+  if (
+    (bundles.isLoading && bundles.loadedProjects.length === 0) ||
+    operationalTimeoffQuery.isLoading ||
+    membersQuery.isLoading
+  ) {
     return (
-      <div className="agile:space-y-4 agile:p-6" data-testid="dashboard-loading">
-        <div className="agile:grid agile:grid-cols-1 agile:gap-3 md:agile:grid-cols-4">
+      <div className="agile:space-y-4 agile:px-4 agile:py-5 agile:sm:px-6" data-testid="dashboard-loading">
+        <div className="agile:grid agile:grid-cols-1 agile:gap-3 agile:md:grid-cols-4">
           <Skeleton className="agile:h-24 agile:w-full" />
           <Skeleton className="agile:h-24 agile:w-full" />
           <Skeleton className="agile:h-24 agile:w-full" />
@@ -407,18 +488,18 @@ export function ScrumDashboardPage({ workspaceId }: WorkspacePageProps) {
     );
   }
 
-  if (dashboardQuery.error || timeoffQuery.error) {
+  if (bundles.error || operationalTimeoffQuery.error) {
     return (
       <div className="agile:flex agile:flex-col agile:items-center agile:gap-3 agile:p-10 agile:text-sm">
-        <p>Failed to load Scrum & PM Dashboard.</p>
+        <p>Failed to load Dashboard.</p>
         <Button
           type="button"
           size="sm"
           variant="outline"
           onClick={() =>
             void Promise.all([
-              dashboardQuery.refetch(),
-              timeoffQuery.refetch(),
+              bundles.refetch(),
+              operationalTimeoffQuery.refetch(),
               membersQuery.refetch(),
             ])
           }
@@ -429,356 +510,214 @@ export function ScrumDashboardPage({ workspaceId }: WorkspacePageProps) {
     );
   }
 
-  const totalActiveProjects = dashboardQuery.data?.totalActiveProjects ?? 0;
-  const hydratedCount = dashboardQuery.data?.bundles.length ?? 0;
-  const failedProjectCount = dashboardQuery.data?.failedProjectCount ?? 0;
-  const isCompleteScope = hydratedCount === totalActiveProjects && failedProjectCount === 0;
-
-  if (
-    (totalActiveProjects === 0 || metrics.totalLeafTasks === 0) &&
-    leaves.length === 0
-  ) {
-    return (
-      <div className="agile:flex agile:flex-col agile:items-center agile:gap-3 agile:p-10 agile:text-sm">
-        <p className="agile:text-muted-foreground">No active Agile tasks or leave requests yet.</p>
-        {canUpdateTasks && (
-          <Button type="button" size="sm" variant="outline" onClick={() => setTimeoffOpen(true)}>
-            {t("timeoff.add")}
-          </Button>
-        )}
-        <TimeoffModal
-          open={timeoffOpen}
-          onClose={() => setTimeoffOpen(false)}
-          workspaceId={workspaceId}
-          members={members}
-          existingLeaves={leaves}
-          holidays={holidays}
-          restrictLeaveApprovers={restrictLeaveApprovers}
-          approverUserIds={approverUserIds}
-          canManageSettings={canManageSettings}
-          canUpdateTasks={canUpdateTasks}
-        />
-      </div>
-    );
-  }
-
-  const attentionCount =
-    metrics.overloadedMembers + metrics.waitingLeaves.length + metrics.activeBlockers.length;
-  const completionPct =
-    metrics.storyTotal > 0 ? Math.round((metrics.storyCompleted / metrics.storyTotal) * 100) : 0;
-  const burnPct =
-    metrics.totalPlanDays > 0
-      ? Math.round((metrics.totalActualDays / metrics.totalPlanDays) * 100)
-      : 0;
+  const weekStartSafe = (prefs.weekStartsOn as 0 | 1 | 2 | 3 | 4 | 5 | 6) ?? 1;
 
   return (
-    <div className="agile:space-y-5 agile:p-6 agile:text-sm">
-      <div className="agile:flex agile:flex-wrap agile:items-center agile:justify-between agile:gap-2">
-        <div>
-          <h1 className="agile:text-lg agile:font-semibold agile:leading-tight agile:tracking-tight agile:text-balance">
+    <div
+      className="agile:space-y-5 agile:px-4 agile:py-5 agile:text-sm agile:sm:px-6"
+      data-testid="dashboard-studio-page"
+    >
+      {/* Header & Submenu Navigation */}
+      <div className="agile:relative agile:z-30 agile:flex agile:flex-wrap agile:items-center agile:justify-between agile:gap-3 agile:border-b agile:border-border agile:pb-3.5">
+        <div className="agile:flex agile:flex-wrap agile:items-baseline agile:gap-x-3 agile:gap-y-0.5">
+          <h1 className="agile:text-xl agile:font-semibold agile:leading-7 agile:tracking-tight">
             {t("pages.dashboard.title")}
           </h1>
-          <p className="agile:font-mono agile:text-xs agile:tabular-nums agile:text-muted-foreground">
-            {settings.dailyCapacityDays.toFixed(1)}d/day baseline · {weekStart} → {weekEnd}
-          </p>
-        </div>
-        <div className="agile:flex agile:items-center agile:gap-2">
-          {!isCompleteScope && (
+          <span className="agile:font-mono agile:text-xs agile:tabular-nums agile:text-muted-foreground">
+            {globalDateRange.isFiltered
+              ? `${globalDateRange.from} → ${globalDateRange.to}`
+              : `${settings.dailyCapacityDays.toFixed(1)}d/day · All time`}
+          </span>
+          {bundles.partialScope && (
             <Badge variant="outline">{t("dashboard.partialScope")}</Badge>
           )}
-          {hydratedCount < totalActiveProjects && (
+        </div>
+
+        <div className="agile:flex agile:flex-wrap agile:items-center agile:gap-2">
+          {/* Global Date Filter (applies to every KPI, widget, query, and chart on Dashboards) */}
+          {activeTab === "layouts" && (
+            <div className="agile:flex agile:flex-wrap agile:items-center agile:gap-1.5">
+              <div
+                role="group"
+                aria-label="Dashboard date range"
+                data-testid="dashboard-date-presets"
+                className="agile:inline-flex agile:items-center agile:gap-0.5 agile:rounded-md agile:border agile:border-border agile:bg-muted/40 agile:p-0.5"
+              >
+                {(
+                  [
+                    { id: "all", label: "All" },
+                    { id: "this_week", label: "Week" },
+                    { id: "this_month", label: "Month" },
+                    { id: "this_quarter", label: "Quarter" },
+                    { id: "this_year", label: "Year" },
+                  ] as const
+                ).map((preset) => {
+                  const active = datePreset === preset.id;
+                  return (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      aria-pressed={active}
+                      data-testid={`dash-date-${preset.id}`}
+                      onClick={() => {
+                        setDatePreset(preset.id);
+                      }}
+                      className={`agile:h-6 agile:cursor-pointer agile:rounded-sm agile:px-2 agile:text-xs agile:font-medium agile:transition-colors ${
+                        active
+                          ? "agile:bg-card agile:text-foreground"
+                          : "agile:text-muted-foreground agile:hover:text-foreground"
+                      }`}
+                    >
+                      {preset.label}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <DateRangePicker
+                from={customDateRange.from}
+                to={customDateRange.to}
+                placeholder="Custom"
+                clearLabel="Reset"
+                align="right"
+                active={datePreset === "custom" && globalDateRange.isFiltered}
+                testId="dash-date-custom-btn"
+                popoverTestId="dash-date-popover"
+                onChange={(next) => {
+                  setCustomDateRange(next);
+                  setDatePreset("custom");
+                }}
+                onClear={() => {
+                  setCustomDateRange({ from: "", to: "" });
+                  setDatePreset("all");
+                }}
+              />
+            </div>
+          )}
+
+          {/* Submenu Tabs: Layouts | Queries | Visualizations */}
+          <nav
+            role="tablist"
+            aria-label="Dashboard sections"
+            className="agile:inline-flex agile:items-center agile:gap-0.5 agile:rounded-md agile:border agile:border-border agile:bg-muted/40 agile:p-0.5"
+          >
+            {(
+              [
+                { id: "layouts", label: "Dashboards", count: dashboards.length + 1 },
+                { id: "queries", label: "Queries", count: savedQueries.length },
+                { id: "visualizations", label: "Visualizations", count: visualizations.length },
+              ] as const
+            ).map((tab) => {
+              const active = activeTab === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  data-testid={`submenu-${tab.id}`}
+                  onClick={() => setActiveTab(tab.id)}
+                  className={`agile:flex agile:h-6 agile:cursor-pointer agile:items-center agile:gap-1.5 agile:rounded-sm agile:px-2.5 agile:text-xs agile:font-medium agile:transition-colors ${
+                    active
+                      ? "agile:bg-card agile:text-foreground"
+                      : "agile:text-muted-foreground agile:hover:text-foreground"
+                  }`}
+                >
+                  <span>{tab.label}</span>
+                  <span className="agile:font-mono agile:text-[10px] agile:tabular-nums agile:opacity-65">
+                    {tab.count}
+                  </span>
+                </button>
+              );
+            })}
+          </nav>
+
+          {bundles.hasMoreProjects && (
             <Button
               type="button"
-              size="sm"
+              size="xs"
               variant="outline"
-              onClick={() => setProjectLimit((n) => n + INITIAL_PROJECT_CAP)}
+              onClick={() => setProjectLimit((n) => n + INITIAL_WORKSPACE_PROJECT_BATCH)}
             >
-              {t("dashboard.loadRemaining")} ({totalActiveProjects - hydratedCount})
-            </Button>
-          )}
-          {canUpdateTasks && (
-            <Button type="button" size="sm" onClick={() => setTimeoffOpen(true)}>
-              {t("timeoff.add")}
+              {t("dashboard.loadRemaining")} (+{INITIAL_WORKSPACE_PROJECT_BATCH})
             </Button>
           )}
         </div>
       </div>
 
-      {/* 4 KPI Cards */}
-      <div className="agile:grid agile:grid-cols-1 agile:gap-3 agile:md:grid-cols-4">
-        <div className="agile:rounded-md agile:border agile:border-border agile:bg-background agile:p-4">
-          <div className="agile:text-xs agile:text-muted-foreground">
-            {t("dashboard.storyCompletion")}
-          </div>
-          <div className="agile:mt-1 agile:font-mono agile:text-xl agile:font-semibold agile:tabular-nums">
-            {metrics.storyCompleted}/{metrics.storyTotal}
-          </div>
-          <div className="agile:mt-1 agile:text-xs agile:text-muted-foreground">
-            {completionPct}% completed across {metrics.storyHealth.length} stories
-          </div>
-        </div>
-        <div className="agile:rounded-md agile:border agile:border-border agile:bg-background agile:p-4">
-          <div className="agile:text-xs agile:text-muted-foreground">
-            {t("dashboard.effortPlanActual")}
-          </div>
-          <div className="agile:mt-1 agile:font-mono agile:text-xl agile:font-semibold agile:tabular-nums">
-            {metrics.totalPlanDays.toFixed(1)}d / {metrics.totalActualDays.toFixed(1)}d
-          </div>
-          <div className="agile:mt-1 agile:text-xs agile:text-muted-foreground">
-            {burnPct}% burned
-          </div>
-        </div>
-        <div className="agile:rounded-md agile:border agile:border-border agile:bg-background agile:p-4">
-          <div className="agile:text-xs agile:text-muted-foreground">
-            {t("dashboard.teamCapacity")}
-          </div>
-          <div className="agile:mt-1 agile:font-mono agile:text-xl agile:font-semibold agile:tabular-nums">
-            {metrics.totalWeeklyAssigned.toFixed(1)}d / {metrics.totalWeeklyCap.toFixed(1)}d
-          </div>
-          {metrics.unassignedLoad > 0 && (
-            <div className="agile:mt-1 agile:text-xs agile:tabular-nums agile:text-amber-500">
-              {t("common.unassigned")}: {metrics.unassignedLoad.toFixed(1)}d
-            </div>
-          )}
-        </div>
-        <div className="agile:rounded-md agile:border agile:border-border agile:bg-background agile:p-4">
-          <div className="agile:text-xs agile:text-muted-foreground">
-            {t("dashboard.attentionNeeded")}
-          </div>
-          <div className="agile:mt-1 agile:font-mono agile:text-xl agile:font-semibold agile:tabular-nums">
-            {attentionCount}
-          </div>
-          <div className="agile:mt-1 agile:text-xs agile:tabular-nums agile:text-amber-500">
-            {metrics.overloadedMembers} Overload · {metrics.waitingLeaves.length} Leave ·{" "}
-            {metrics.activeBlockers.length} Blocker
-          </div>
-        </div>
-      </div>
+      {/* Submenu Body */}
+      {activeTab === "layouts" && (
+        <ElementorDashboardCanvas
+          workspaceId={workspaceId}
+          currentUserId={currentUser?.id ?? null}
+          canShareWorkspace={canUpdateTasks}
+          canUpdateTasks={canUpdateTasks}
+          isAdmin={canManageSettings}
+          isAuthorizedApprover={isAuthorizedApprover}
+          decidePending={mutations.decideTimeoff.isPending}
+          pluginId={plugin.id}
+          dashboards={dashboards}
+          savedQueries={savedQueries}
+          visualizations={visualizations}
+          projects={pivotProjects}
+          pivotTasks={pivotTasks}
+          relationsByProjectId={bundles.relationsByProjectId}
+          effortByTaskId={bundles.effortByTaskId}
+          workspaceLabels={workspaceLabels}
+          members={members}
+          settings={settings}
+          localToday={localToday}
+          weekStartsOn={weekStartSafe}
+          workspaceComplete={bundles.workspaceComplete}
+          metrics={metrics}
+          globalDateRange={globalDateRange}
+          onDecideLeave={(leaveId, decision) =>
+            void mutations.decideTimeoff.mutateAsync({ leaveId, decision })
+          }
+          onNavigate={navigate}
+          onGoToLibrary={(tab) => setActiveTab(tab)}
+        />
+      )}
 
-      {/* 12-Col Asymmetric Body matching Doop 1C */}
-      <div className="agile:grid agile:grid-cols-1 agile:gap-4 agile:lg:grid-cols-12">
-        {/* Left 7 Cols: Resource Monitoring & Rebalancing */}
-        <div className="agile:flex agile:flex-col agile:justify-between agile:space-y-4 agile:rounded-md agile:border agile:border-border agile:bg-background agile:p-4 agile:lg:col-span-7">
-          <div className="agile:space-y-3">
-            <div className="agile:flex agile:items-center agile:justify-between agile:gap-2">
-              <h2 className="agile:font-semibold">{t("dashboard.teamCapacity")}</h2>
-              <Badge variant="outline" size="sm">
-                {settings.dailyCapacityDays.toFixed(1)}d / person / day
-              </Badge>
-            </div>
-            <div className="agile:space-y-2.5">
-              {metrics.memberSummaries.map((s) => {
-                const ratio = s.weeklyCap > 0 ? Math.min(100, (s.weeklyLoad / s.weeklyCap) * 100) : 100;
-                const barColor = s.overloaded
-                  ? "agile:bg-rose-500"
-                  : s.freeBuffer === 0 && s.weeklyCap > 0
-                    ? "agile:bg-foreground"
-                    : "agile:bg-emerald-500";
-                const initials = s.member.name
-                  .trim()
-                  .split(/\s+/)
-                  .map((p) => p[0] ?? "")
-                  .join("")
-                  .slice(0, 2)
-                  .toUpperCase();
-                return (
-                  <div
-                    key={s.member.id}
-                    className="agile:space-y-2 agile:rounded-md agile:border agile:border-border/70 agile:p-3"
-                  >
-                    <div className="agile:flex agile:items-center agile:justify-between agile:gap-2">
-                      <div className="agile:flex agile:items-center agile:gap-2">
-                        <span className="agile:inline-flex agile:h-6 agile:w-6 agile:items-center agile:justify-center agile:rounded-full agile:border agile:border-border agile:bg-muted/40 agile:font-mono agile:text-[10px]">
-                          {initials}
-                        </span>
-                        <span className="agile:font-medium">{s.member.name}</span>
-                        {s.overloaded && <Badge variant="destructive">Over</Badge>}
-                        {isCompleteScope && !s.overloaded && s.freeBuffer > 0 && (
-                          <Badge variant="outline">
-                            {t("dashboard.freeBuffer", { days: s.freeBuffer.toFixed(1) })}
-                          </Badge>
-                        )}
-                      </div>
-                      <span className="agile:font-mono agile:text-xs agile:tabular-nums">
-                        {s.weeklyLoad.toFixed(1)}d / {s.weeklyCap.toFixed(1)}d
-                      </span>
-                    </div>
-                    <div className="agile:h-1.5 agile:w-full agile:overflow-hidden agile:rounded-full agile:bg-muted">
-                      <div
-                        className={`agile:h-full agile:rounded-full ${barColor}`}
-                        style={{ width: `${ratio}%` }}
-                      />
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          </div>
+      {activeTab === "queries" && (
+        <QueriesLibraryTab
+          workspaceId={workspaceId}
+          currentUserId={currentUser?.id ?? null}
+          canShareWorkspace={canUpdateTasks}
+          isAdmin={canManageSettings}
+          savedQueries={savedQueries}
+          projects={pivotProjects}
+          pivotTasks={pivotTasks}
+          relationsByProjectId={bundles.relationsByProjectId}
+          effortByTaskId={bundles.effortByTaskId}
+          workspaceLabels={workspaceLabels}
+          labelChoices={labelChoices}
+          members={members}
+          settings={settings}
+          localToday={localToday}
+          weekStartsOn={weekStartSafe}
+        />
+      )}
 
-          {isCompleteScope && (metrics.overloadedMembers > 0 || metrics.unassignedLoad > 0) && (
-            <div className="agile:rounded-md agile:border agile:border-amber-500/40 agile:bg-amber-500/10 agile:p-3 agile:text-xs">
-              <div className="agile:font-semibold agile:text-amber-600 dark:agile:text-amber-400">
-                Rebalance Suggestion
-              </div>
-              <p className="agile:mt-0.5 agile:text-muted-foreground">
-                {t("dashboard.rebalanceHint")}
-              </p>
-            </div>
-          )}
-        </div>
-
-        {/* Right 5 Cols: Active Blockers, Leave Queue, Story Health Roll-up */}
-        <div className="agile:space-y-4 agile:lg:col-span-5">
-          {/* Active Blockers */}
-          <div className="agile:space-y-2.5 agile:rounded-md agile:border agile:border-border agile:bg-background agile:p-4">
-            <div className="agile:flex agile:items-center agile:justify-between">
-              <h2 className="agile:font-semibold">{t("dashboard.activeBlockers")}</h2>
-              <Badge variant={metrics.activeBlockers.length > 0 ? "destructive" : "outline"}>
-                {metrics.activeBlockers.length}
-              </Badge>
-            </div>
-            {metrics.activeBlockers.length === 0 ? (
-              <p className="agile:text-xs agile:text-muted-foreground">—</p>
-            ) : (
-              <div className="agile:space-y-2">
-                {metrics.activeBlockers.map(({ projectId, projectName, task, note, actualDays, planDays }) => (
-                  <button
-                    key={task.id}
-                    type="button"
-                    onClick={() =>
-                      navigate(
-                        `/dashboard/workspace/${workspaceId}/project/${projectId}/plugin/${plugin.id}/agile-tree`,
-                      )
-                    }
-                    className="agile:block agile:w-full agile:cursor-pointer agile:space-y-1 agile:rounded-md agile:border agile:border-rose-500/40 agile:bg-rose-500/10 agile:p-3 agile:text-left agile:text-xs agile:transition-colors hover:agile:bg-rose-500/15"
-                  >
-                    <div className="agile:flex agile:items-center justify-between agile:gap-2">
-                      <span title={task.title} className="agile:truncate agile:font-semibold">
-                        {task.title}
-                      </span>
-                      <Badge variant="destructive" size="sm">
-                        {actualDays.toFixed(1)}/{planDays.toFixed(1)}d · {projectName}
-                      </Badge>
-                    </div>
-                    {note && (
-                      <p className="agile:line-clamp-2 agile:text-muted-foreground">{note}</p>
-                    )}
-                  </button>
-                ))}
-              </div>
-            )}
-          </div>
-
-          {/* Leave Approval Queue */}
-          <div className="agile:space-y-2.5 agile:rounded-md agile:border agile:border-border agile:bg-background agile:p-4">
-            <div className="agile:flex agile:items-center agile:justify-between">
-              <h2 className="agile:font-semibold">{t("dashboard.leaveQueue")}</h2>
-              <Badge variant="outline">{metrics.waitingLeaves.length}</Badge>
-            </div>
-            {metrics.waitingLeaves.length === 0 ? (
-              <p className="agile:text-xs agile:text-muted-foreground">—</p>
-            ) : (
-              <div className="agile:space-y-2">
-                {metrics.waitingLeaves.map((leave) => (
-                  <div
-                    key={leave.id}
-                    className="agile:flex agile:min-h-[44px] agile:items-center agile:justify-between agile:gap-2 agile:rounded agile:border agile:border-border/70 agile:px-3 agile:py-1.5 agile:text-xs"
-                  >
-                    <div>
-                      <div className="agile:font-medium">{leave.memberName}</div>
-                      <div className="agile:font-mono agile:tabular-nums agile:text-muted-foreground">
-                        {leave.startDate} → {leave.endDate}
-                      </div>
-                    </div>
-                    {canUpdateTasks && isAuthorizedApprover && (
-                      <div className="agile:flex agile:items-center agile:gap-1.5">
-                        <Button
-                          type="button"
-                          size="xs"
-                          variant="outline"
-                          disabled={mutations.decideTimeoff.isPending}
-                          onClick={() =>
-                            void mutations.decideTimeoff.mutateAsync({
-                              leaveId: leave.id,
-                              decision: "rejected",
-                            })
-                          }
-                        >
-                          {t("timeoff.reject")}
-                        </Button>
-                        <Button
-                          type="button"
-                          size="xs"
-                          disabled={mutations.decideTimeoff.isPending}
-                          onClick={() =>
-                            void mutations.decideTimeoff.mutateAsync({
-                              leaveId: leave.id,
-                              decision: "approved",
-                            })
-                          }
-                        >
-                          {t("timeoff.approve")}
-                        </Button>
-                      </div>
-                    )}
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-
-          {/* Story Health Roll-up */}
-          {metrics.storyHealth.length > 0 && (
-            <div className="agile:space-y-2.5 agile:rounded-md agile:border agile:border-border agile:bg-background agile:p-4">
-              <div className="agile:flex agile:items-center agile:justify-between">
-                <h2 className="agile:font-semibold">Story Health Roll-up</h2>
-                <span className="agile:font-mono agile:text-[11px] agile:text-muted-foreground">
-                  Plan / Actual
-                </span>
-              </div>
-              <div className="agile:space-y-1.5">
-                {metrics.storyHealth.slice(0, 6).map((sh) => (
-                  <button
-                    key={sh.story.id}
-                    type="button"
-                    onClick={() =>
-                      navigate(
-                        `/dashboard/workspace/${workspaceId}/project/${sh.projectId}/plugin/${plugin.id}/agile-tree`,
-                      )
-                    }
-                    className="agile-hover-row agile:flex agile:w-full agile:cursor-pointer agile:items-center agile:justify-between agile:gap-2 agile:rounded agile:px-2 agile:py-1.5 agile:text-left agile:text-xs agile:transition-colors"
-                  >
-                    <span title={sh.story.title} className="agile:truncate agile:font-medium">
-                      {sh.story.title}
-                    </span>
-                    <div className="agile:flex agile:shrink-0 agile:items-center agile:gap-3 agile:font-mono agile:text-xs agile:tabular-nums">
-                      <span className="agile:text-muted-foreground">
-                        {sh.completedCount}/{sh.totalCount}
-                      </span>
-                      <span>
-                        {sh.planDays.toFixed(1)}d / {sh.actualDays.toFixed(1)}d
-                      </span>
-                    </div>
-                  </button>
-                ))}
-              </div>
-            </div>
-          )}
-        </div>
-      </div>
-
-      <TimeoffModal
-        open={timeoffOpen}
-        onClose={() => setTimeoffOpen(false)}
-        workspaceId={workspaceId}
-        members={members}
-        existingLeaves={leaves}
-        holidays={holidays}
-        restrictLeaveApprovers={restrictLeaveApprovers}
-        approverUserIds={approverUserIds}
-        canManageSettings={canManageSettings}
-        canUpdateTasks={canUpdateTasks}
-      />
+      {activeTab === "visualizations" && (
+        <VisualizationsLibraryTab
+          workspaceId={workspaceId}
+          currentUserId={currentUser?.id ?? null}
+          canShareWorkspace={canUpdateTasks}
+          isAdmin={canManageSettings}
+          savedQueries={savedQueries}
+          visualizations={visualizations}
+          projects={pivotProjects}
+          pivotTasks={pivotTasks}
+          relationsByProjectId={bundles.relationsByProjectId}
+          effortByTaskId={bundles.effortByTaskId}
+          workspaceLabels={workspaceLabels}
+          members={members}
+          settings={settings}
+          localToday={localToday}
+          weekStartsOn={weekStartSafe}
+        />
+      )}
     </div>
   );
 }

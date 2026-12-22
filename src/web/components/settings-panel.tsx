@@ -12,11 +12,13 @@ import { useEffect, useState } from "react";
 import { addDaysUtc, todayUtc } from "../../shared/dates.js";
 import {
   useAgileMutations,
+  useMcpStatus,
   useTimeoffData,
   useWorkspaceApprovers,
   useWorkspaceCapabilities,
   useWorkspaceMembers,
 } from "../hooks/use-agile-queries.js";
+import { DatePicker } from "./date-picker.js";
 import { TimeoffModal } from "./timeoff-modal.js";
 
 export function AgileSettingsPanel({ workspaceId }: SettingsPanelProps) {
@@ -30,6 +32,7 @@ export function AgileSettingsPanel({ workspaceId }: SettingsPanelProps) {
   const capsQuery = useWorkspaceCapabilities(workspaceId);
   const approversQuery = useWorkspaceApprovers(workspaceId);
   const timeoffQuery = useTimeoffData(workspaceId, from, to);
+  const mcpStatusQuery = useMcpStatus(workspaceId);
 
   const mutations = useAgileMutations({ workspaceId });
 
@@ -110,6 +113,10 @@ export function AgileSettingsPanel({ workspaceId }: SettingsPanelProps) {
   };
 
   const holidays = timeoffQuery.data?.holidays ?? [];
+  const mcpSupported = Boolean(mcpStatusQuery.data?.hostSupported);
+  const mcpTools = mcpStatusQuery.data?.registeredTools ?? [];
+  const mcpContractVersion = mcpStatusQuery.data?.contractVersion ?? 1;
+  const mcpNamespace = mcpStatusQuery.data?.namespace ?? "agile";
 
   return (
     <div className="agile:mt-4 agile:max-w-[704px] agile:space-y-4 agile:text-sm">
@@ -206,20 +213,22 @@ export function AgileSettingsPanel({ workspaceId }: SettingsPanelProps) {
           <Badge variant="outline">{holidays.length}</Badge>
         </div>
 
-        <div className="agile:grid agile:grid-cols-1 agile:gap-2 sm:agile:grid-cols-4">
-          <Input
-            type="date"
-            aria-label="Holiday start"
+        <div className="agile:grid agile:grid-cols-1 agile:gap-2 agile:sm:grid-cols-4">
+          <DatePicker
+            ariaLabel="Holiday start"
             value={holidayStart}
+            size="sm"
+            clearable={false}
             disabled={!canManageSettings}
-            onChange={(e) => setHolidayStart(e.target.value)}
+            onChange={setHolidayStart}
           />
-          <Input
-            type="date"
-            aria-label="Holiday end"
+          <DatePicker
+            ariaLabel="Holiday end"
             value={holidayEnd}
+            size="sm"
+            clearable={false}
             disabled={!canManageSettings}
-            onChange={(e) => setHolidayEnd(e.target.value)}
+            onChange={setHolidayEnd}
           />
           <Input
             type="text"
@@ -260,6 +269,40 @@ export function AgileSettingsPanel({ workspaceId }: SettingsPanelProps) {
             </div>
           ))}
         </div>
+      </div>
+
+      <Separator />
+
+      {/* Plugin MCP Tools Status Card */}
+      <div
+        className="agile:space-y-2.5 agile:rounded-md agile:border agile:border-border agile:bg-muted/15 agile:p-3"
+        data-testid="settings-mcp-card"
+      >
+        <div className="agile:flex agile:flex-wrap agile:items-center agile:justify-between agile:gap-2">
+          <div className="agile:flex agile:items-center agile:gap-2">
+            <Label>{t("settings.mcpTitle")}</Label>
+            <span className="agile:font-mono agile:text-[11px] agile:text-muted-foreground">
+              v{mcpContractVersion} · {mcpNamespace}
+            </span>
+          </div>
+          <Badge variant={mcpSupported ? "default" : "outline"}>
+            {mcpSupported ? t("settings.mcpActive") : t("settings.mcpInactive")}
+          </Badge>
+        </div>
+
+        {mcpSupported ? (
+          <div className="agile:flex agile:flex-wrap agile:gap-1.5">
+            {mcpTools.map((tool) => (
+              <Badge key={tool} variant="secondary" size="sm">
+                <span className="agile:font-mono">{tool}</span>
+              </Badge>
+            ))}
+          </div>
+        ) : (
+          <p className="agile:text-xs agile:text-muted-foreground">
+            {t("settings.mcpUpgradeHint")}
+          </p>
+        )}
       </div>
     </div>
   );

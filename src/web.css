@@ -39,10 +39,30 @@
   }
 }
 
+.agile-dialog:modal {
+  margin: auto;
+  max-height: min(90vh, calc(100dvh - 2rem));
+  overscroll-behavior: contain;
+}
+
+.agile-dialog::backdrop {
+  background-color: rgb(0 0 0 / 0.5);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+.agile-hide-scrollbar-x::-webkit-scrollbar:horizontal {
+  display: none;
+  height: 0;
+}
+
 @media (pointer: coarse) {
   dialog input,
   dialog select,
-  dialog textarea {
+  dialog textarea,
+  [data-testid="dashboard-studio-page"] input,
+  [data-testid="dashboard-studio-page"] select,
+  [data-testid="dashboard-studio-page"] textarea {
     font-size: 16px;
   }
 }

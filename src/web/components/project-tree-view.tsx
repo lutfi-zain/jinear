@@ -193,7 +193,7 @@ export function ProjectTreeView({ workspaceId, projectId }: ProjectViewProps) {
     return (
       <div key={node.story.id} className="agile:border-b agile:border-border/60 last:agile:border-b-0">
         <div
-          className={`agile-hover-row agile:grid agile:min-h-[44px] agile:grid-cols-[minmax(260px,1fr)_120px_160px_130px_220px] agile:items-center agile:gap-2 agile:px-3 agile:text-xs agile:transition-colors ${
+          className={`agile-hover-row agile:grid agile:min-h-[46px] agile:grid-cols-[minmax(260px,1fr)_120px_160px_130px_220px] agile:items-center agile:gap-2 agile:px-3 agile:text-xs agile:transition-colors ${
             isParent ? "agile:bg-muted/15" : ""
           }`}
         >
@@ -207,7 +207,7 @@ export function ProjectTreeView({ workspaceId, projectId }: ProjectViewProps) {
                 type="button"
                 aria-label={isCollapsed ? "Expand" : "Collapse"}
                 aria-expanded={!isCollapsed}
-                className="agile:flex agile:h-6 agile:w-6 agile:shrink-0 agile:cursor-pointer agile:items-center agile:justify-center agile:rounded agile:text-xs agile:text-muted-foreground agile:transition-colors hover:agile:bg-muted hover:agile:text-foreground"
+                className="agile:flex agile:h-6 agile:w-6 agile:shrink-0 agile:cursor-pointer agile:items-center agile:justify-center agile:rounded agile:text-xs agile:text-muted-foreground agile:transition-colors agile:hover:bg-muted agile:hover:text-foreground"
                 onClick={() =>
                   setCollapsed((prev) => ({ ...prev, [node.story.id]: !prev[node.story.id] }))
                 }
@@ -231,7 +231,7 @@ export function ProjectTreeView({ workspaceId, projectId }: ProjectViewProps) {
             <button
               type="button"
               title={node.story.title}
-              className={`agile:cursor-pointer agile:truncate agile:text-left hover:agile:underline ${
+              className={`agile:cursor-pointer agile:truncate agile:text-left agile:hover:underline ${
                 isParent ? "agile:font-semibold" : "agile:font-medium"
               }`}
               onClick={() => openTask(node.story.id)}
@@ -278,7 +278,7 @@ export function ProjectTreeView({ workspaceId, projectId }: ProjectViewProps) {
                 <span
                   title={node.story.assigneeName ?? t("common.unassigned")}
                   className={`agile:truncate ${
-                    node.story.assigneeName ? "" : "agile:text-amber-500"
+                    node.story.assigneeName ? "" : "agile:text-warning-foreground"
                   }`}
                 >
                   {node.story.assigneeName ?? t("common.unassigned")}
@@ -327,9 +327,9 @@ export function ProjectTreeView({ workspaceId, projectId }: ProjectViewProps) {
   };
 
   return (
-    <div className="agile:space-y-2 agile:p-3">
+    <div className="agile:space-y-3 agile:px-4 agile:py-4 agile:sm:px-6">
       {/* Sub-toolbar */}
-      <div className="agile:flex agile:flex-wrap agile:items-center agile:justify-between agile:gap-2">
+      <div className="agile:flex agile:flex-wrap agile:items-center agile:justify-between agile:gap-2 agile:rounded-md agile:border agile:border-border agile:bg-card agile:px-3 agile:py-2">
         <div className="agile:flex agile:items-center agile:gap-1.5">
           <Button type="button" size="xs" variant="outline" onClick={expandAll}>
             Expand all
@@ -356,7 +356,7 @@ export function ProjectTreeView({ workspaceId, projectId }: ProjectViewProps) {
         </div>
       )}
 
-      <div className="agile:overflow-x-auto agile:rounded-md agile:border agile:border-border agile:bg-background">
+      <div className="agile:overflow-x-auto agile:rounded-md agile:border agile:border-border agile:bg-card">
         <div className="agile:min-w-[890px]">
           <div className="agile:grid agile:grid-cols-[minmax(260px,1fr)_120px_160px_130px_220px] agile:gap-2 agile:border-b agile:border-border agile:bg-muted/20 agile:px-3 agile:py-2 agile:text-xs agile:font-medium agile:text-muted-foreground">
             <span>Story / Sub-task Hierarchy</span>

@@ -10,13 +10,18 @@ import {
 } from "@kaneo/plugin-sdk/web";
 import { useState } from "react";
 import { todayLocal } from "../../shared/dates.js";
-import { computeStoryRollups, computeTaskActualDays } from "../../shared/rollup.js";
-import { sanitizeAgileSettings } from "../../shared/schemas.js";
+import {
+  computeStoryRollups,
+  computeTaskActualDays,
+  normalizeTaskWorklogs,
+} from "../../shared/rollup.js";
+import { getEffectivePlanUpdatedAt, sanitizeAgileSettings } from "../../shared/schemas.js";
 import {
   useAgileMutations,
   useProjectRelations,
   useProjectSummary,
   useWorkspaceCapabilities,
+  useWorkspaceMembers,
 } from "../hooks/use-agile-queries.js";
 import { DailyUpdateModal } from "./daily-update-modal.js";
 
@@ -30,6 +35,7 @@ export function TaskEffortPanel({ workspaceId, projectId, taskId }: TaskPanelPro
   const tasksQuery = useTasks(projectId);
   const projectQuery = useProject(projectId);
   const relationsQuery = useProjectRelations(projectId);
+  const membersQuery = useWorkspaceMembers(workspaceId);
   const capsQuery = useWorkspaceCapabilities(workspaceId);
   const allTasks = tasksQuery.data ?? [];
   const summaryQuery = useProjectSummary(
@@ -54,6 +60,7 @@ export function TaskEffortPanel({ workspaceId, projectId, taskId }: TaskPanelPro
   );
   const canUpdateTasks = Boolean(capsQuery.data?.updateTasks);
   const canUpdateProjects = Boolean(capsQuery.data?.updateProjects);
+  const canManageSettings = Boolean(capsQuery.data?.manageSettings);
 
   const mutations = useAgileMutations({
     workspaceId,
@@ -108,7 +115,7 @@ export function TaskEffortPanel({ workspaceId, projectId, taskId }: TaskPanelPro
       await mutations.putEffort.mutateAsync({
         taskId,
         planDays: val,
-        expectedUpdatedAt: effortDoc?.updatedAt ?? null,
+        expectedUpdatedAt: getEffectivePlanUpdatedAt(effortDoc),
       });
       setPlanDraft(null);
       toast.success(t("common.save"));
@@ -131,9 +138,21 @@ export function TaskEffortPanel({ workspaceId, projectId, taskId }: TaskPanelPro
     }
   };
 
-  const recentLogs = Object.entries(effortDoc?.dailyLogs ?? {}).sort(([a], [b]) =>
-    b.localeCompare(a),
-  );
+  const members = membersQuery.data ?? [];
+  const memberNameById = new Map(members.map((m) => [m.id, m.name]));
+  const normalizedWorklogs = normalizeTaskWorklogs(effortDoc);
+  const recentRows = Object.entries(normalizedWorklogs)
+    .flatMap(([date, byUser]) =>
+      Object.entries(byUser).map(([userId, entry]) => ({
+        key: `${date}:${userId}`,
+        date,
+        userId,
+        memberName: memberNameById.get(userId) ?? userId,
+        entry,
+      })),
+    )
+    .sort((a, b) => b.date.localeCompare(a.date) || a.memberName.localeCompare(b.memberName));
+
   const leafPlan = effortDoc?.planDays ?? 0;
   const leafActual = computeTaskActualDays(effortDoc);
   const leafBurnPct = leafPlan > 0 ? Math.round((leafActual / leafPlan) * 100) : 0;
@@ -174,7 +193,6 @@ export function TaskEffortPanel({ workspaceId, projectId, taskId }: TaskPanelPro
         </div>
       ) : (
         <div className="agile:space-y-3">
-          {/* Summary strip matching OV-01 */}
           <div className="agile:flex agile:flex-wrap agile:items-center agile:justify-between agile:gap-2 agile:rounded-md agile:border agile:border-border agile:bg-muted/15 agile:px-3 agile:py-2 agile:text-xs">
             <div className="agile:font-mono agile:tabular-nums">
               {t("common.plan")}: <strong>{leafPlan.toFixed(1)}d</strong> · {t("common.actual")}:{" "}
@@ -188,7 +206,6 @@ export function TaskEffortPanel({ workspaceId, projectId, taskId }: TaskPanelPro
             </Badge>
           </div>
 
-          {/* Quick Effort & Plan Edit Controls */}
           <div className="agile:flex agile:flex-wrap agile:items-end agile:gap-2">
             <div className="agile:w-28 agile:space-y-1">
               <Label htmlFor="agile-panel-plan">{t("common.plan")}</Label>
@@ -239,20 +256,26 @@ export function TaskEffortPanel({ workspaceId, projectId, taskId }: TaskPanelPro
             )}
           </div>
 
-          {/* Recent Daily Logs */}
-          {recentLogs.length > 0 && (
-            <div className="agile:space-y-1.5">
-              {recentLogs.slice(0, 5).map(([date, entry]) => (
+          {recentRows.length > 0 && (
+            <div className="agile:space-y-1.5" data-testid="panel-worklog-list">
+              {recentRows.slice(0, 8).map(({ key, date, memberName, entry }) => (
                 <div
-                  key={date}
+                  key={key}
                   className={`agile:space-y-1 agile:rounded-md agile:border agile:px-3 agile:py-2 agile:text-xs ${
                     entry.isBlocker
-                      ? "agile:border-rose-500/40 agile:bg-rose-500/10"
-                      : "agile:border-border agile:bg-background"
+                      ? "agile:border-destructive/40 agile:bg-destructive/10"
+                      : "agile:border-border agile:bg-card"
                   }`}
                 >
                   <div className="agile:flex agile:items-center agile:justify-between agile:gap-2">
-                    <span className="agile:font-mono agile:font-medium agile:tabular-nums">{date}</span>
+                    <div className="agile:flex agile:items-center agile:gap-1.5">
+                      <span className="agile:font-mono agile:font-medium agile:tabular-nums">
+                        {date}
+                      </span>
+                      <Badge variant="outline" size="sm">
+                        {memberName}
+                      </Badge>
+                    </div>
                     <div className="agile:flex agile:items-center agile:gap-1.5">
                       {entry.isBlocker && <Badge variant="destructive">{t("common.blocker")}</Badge>}
                       <span className="agile:font-mono agile:tabular-nums">
@@ -260,9 +283,7 @@ export function TaskEffortPanel({ workspaceId, projectId, taskId }: TaskPanelPro
                       </span>
                     </div>
                   </div>
-                  {entry.note && (
-                    <p className="agile:text-muted-foreground">{entry.note}</p>
-                  )}
+                  {entry.note && <p className="agile:text-muted-foreground">{entry.note}</p>}
                 </div>
               ))}
             </div>
@@ -280,6 +301,8 @@ export function TaskEffortPanel({ workspaceId, projectId, taskId }: TaskPanelPro
             canUpdateTasks={canUpdateTasks}
             canUpdateProjects={canUpdateProjects}
             mirrorCustomFields={settings.mirrorCustomFields}
+            members={members}
+            canManageSettings={canManageSettings}
           />
         </div>
       )}

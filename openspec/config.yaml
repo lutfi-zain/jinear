@@ -7,10 +7,11 @@ schema: spec-driven
 
 context: |
   Project scope: official-SDK Kaneo plugin (`@kaneo/plugin-sdk`, `engines.kaneo: ">=2.50.0 <3"`, verified on Kaneo `v2.50.0` / `b589f20c`) following the locked Hybrid Native-First Suite (`projectViews`: `agile-tree` and `agile-timeline` replacing `@kaneo/gantt`; `taskPanels`: `effort-log`; `pages`: `scrum-dashboard`; `settingsPanel`; `commands`).
-  Authoritative discovery baseline: `.factory/prototype/kaneo-agile/brief.md`, `.factory/prototype/kaneo-agile/scope.json`, `DESIGN.md`, `docs/kaneo-host-inventory.md`, and Doop canvas `kXDsJpdFE4`.
+  Authoritative discovery baseline: `.factory/prototype/kaneo-agile/brief.md`, `.factory/prototype/kaneo-agile/scope.json`, `DESIGN.md`, `docs/kaneo-host-inventory.md`, Doop canvas `kXDsJpdFE4` (V1), and Doop canvas `59kRFGSXhY` page `V3 · Granular Primitives` (V2).
   Hard boundaries:
-  - Never fork or patch Kaneo Core (do not try to move native `Board`/`List`/`Calendar` outside the `Display` popover or register custom tools on `/api/mcp`).
-  - Zero standalone companion MCP server in V1; Kaneo's built-in MCP reads mirrored Custom Fields and task relations, while plugin Hono routes (`/api/plugins/<id>/*`) stay Zod-validated and compatible with both browser sessions and `Authorization: Bearer $KANEO_API_KEY`.
+  - Keep native `Board`/`List`/`Calendar` inside Kaneo's `Display` popover (never break core navigation layout). Extending `@kaneo/plugin-sdk` and Kaneo Core `/api/mcp` for generic plugin MCP tool registration is explicitly authorized for V2 via a cleanly separated Core SDK contract; still zero standalone companion MCP server.
+  - Plugin Hono routes (`/api/plugins/<id>/*`) stay Zod-validated and compatible with both browser sessions and `Authorization: Bearer $KANEO_API_KEY`; any plugin MCP tools registered via `@kaneo/plugin-sdk` MUST expose thin, generic primitives over plugin storage/queries rather than org-specific hardcoded reports.
+  - Avoid org-specific overfitting: never hardcode custom work category entities, duplicate task status machines in daily cells, or `Reopen` states. Use native Kaneo workspace Labels (aggregated by `label.name`), native task statuses, and generic composable primitives (`worklog(task, userId, date)`, customizable Hybrid Timeline/Worklog + expandable Person Capacity, and Generic Pivot & Saved Views).
   - `kaneo.storage(workspaceId)` is the single source of truth for `Plan (d)`, `Actual (d)`, daily standup notes, blockers, and leave records; parent Story totals/spans are computed deterministically from child `subtask` relations (`GET /api/task-relation/project/{projectId}`). Optional one-way mirroring of total `Plan (d)` and `Actual (d)` into native `number` Custom Fields runs from the web entry via `useKaneoApi()` (`PluginServerContext` has no `kaneo.api` client).
   - Direct Timeline drag/resize persists `startDate`/`dueDate` via `useUpdateTask()`, preserves `Plan (d)` by default with auto-spread daily load (auto-filling `Plan (d) = workingDays` only when scheduling an unestimated task), and never alters historical logged `Actual (d)` or standup notes.
   - Leave / Time-off uses 1-step status (`Waiting Approval` -> `Approved` / `Rejected`) with Open Trust by default (`kaneo.guard.workspace("workspaceId", { workspace: ["read"], task: ["update"] })`, blocking read-only `Viewer` roles with `HTTP 403`) plus an atomic Workspace Admin lock (`Restrict Leave Approvers` / `Batasi Penyetuju Cuti` + `approverUserIds` saved in `config:approvers` via `workspace:manage_settings`). `Waiting Approval` never deducts official capacity; `Workspace Holiday` auto-approves behind dedicated admin routes.
@@ -19,8 +20,9 @@ context: |
 
 rules:
   proposal:
-    - Explicitly list V1 exclusions (no Kaneo Core fork, no standalone companion MCP server, no multi-level HRIS approval chain).
-    - Reference the affected surface IDs from `.factory/prototype/kaneo-agile/scope.json` and Doop canvas `kXDsJpdFE4` for any UI-facing change.
+    - Explicitly list exclusions (no standalone companion MCP server, no multi-level HRIS approval chain, no hardcoded org-specific work categories or duplicate cell status/reopen machines).
+    - Separate any Kaneo Core `@kaneo/plugin-sdk` + `/api/mcp` extension contract cleanly from `kaneo-plugin-agile` plugin changes.
+    - Reference the affected surface IDs from `.factory/prototype/kaneo-agile/scope.json` and Doop canvas `kXDsJpdFE4` / `59kRFGSXhY` (`V3 · Granular Primitives`) for any UI-facing change.
   specs:
     - Cover every lifecycle state declared for affected surfaces in `.factory/prototype/kaneo-agile/scope.json` (`ready`, `empty`, `loading`, `error`, plus domain states such as `dragging`, `leave-conflict`, `waiting-approval`, `approved`, `leave-queue`).
     - State exact `kaneo.guard.{workspace,project,task}` permission requirements, reserved path exclusions (`assets`, `data`, `workspace`, `webhooks`), and `project.moved` / `task.deleted` storage behavior for every route and key.

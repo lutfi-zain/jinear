@@ -34,7 +34,8 @@ npm run build   # runs kaneo-plugin build
 
 ## Domain Invariants
 
-- **Bottom-Up Story DAG Roll-ups (`computeStoryRollups`):** Any task with `>= 1` `subtask` child is structurally a Parent Story. Cycles are broken iteratively by promoting the lowest `(number ?? Infinity, id)` node and severing re-entry edges. Diamond/multi-parent paths deduplicate reachable leaf descendants per Story node; parent `planDays`, `actualDays`, `completedCount`, `totalCount`, `[spanStartDate, spanDueDate]`, and `hasActiveBlocker` are computed strictly from leaf descendants.
+- **Multi-User Daily Worklogs (`worklogs[date][userId]` & `planUpdatedAt`):** `TaskEffortDocument` additively stores `worklogs` (`date -> userId -> { actualDays 0..3, note <= 1000, isBlocker, updatedAt, updatedBy }`, capped at `2000` entries/task, rejecting prototype keys via `safeUserIdSchema`) alongside `planUpdatedAt: string | null`. Read synthesis (`normalizeTaskWorklogs`) and server write materialization unify untouched legacy `dailyLogs[date]` under `entry.updatedBy || "unassigned"`. V2 writes materialize legacy dates before concurrency checks, backfill/preserve `planUpdatedAt` (checked via `getEffectivePlanUpdatedAt(doc)` — never `??`), and remove persisted `dailyLogs[date]` so multi-user daily sums `> 3.0d` remain valid.
+- **Bottom-Up Story DAG Roll-ups (`computeStoryRollups`):** Any task with `>= 1` `subtask` child is structurally a Parent Story. Cycles are broken iteratively by promoting the lowest `(number ?? Infinity, id)` node and severing re-entry edges. Diamond/multi-parent paths deduplicate reachable leaf descendants per Story node; parent `planDays`, `actualDays`, `completedCount`, `totalCount`, `[spanStartDate, spanDueDate]`, and `hasActiveBlocker` are computed strictly from leaf descendants. Generic `computeStoryRollups<T>` also exposes `parentsByChild` for ancestor label inheritance.
 - **Proportional Capacity (`effectiveCap`):**
   `effectiveCap = (isNonWorkingDay || isWorkspaceHoliday) ? 0 : max(0, dailyCapacityDays - maxApprovedLeaveDeduction)`
   - `Waiting Approval` (`waiting_approval`) and `Rejected` (`rejected`) leaves deduct `0`.
@@ -80,16 +81,25 @@ All plugin routes mount under `/api/plugins/agile/...` (avoiding Kaneo's reserve
 
 ---
 
-## Agile Timeline, Forecast Strip & Time-off Modal
+## Hybrid Timeline, Worklog Grid, Expandable Capacity & Time-off Modal
 
-- **Agile Timeline (`agile-timeline`):** Registers `scope: "schedule"`, `display: WeekStartControl`, and `countsTask` (`startDate || dueDate`). Supports `Day` (`14d`), `Week` (`8w`), and `Month` (`6m`) scales, `Story` and `Assignee` grouping, an `Unscheduled` tray (`Schedule Today` `[today, today]`), drag/drop & edge resize, `leave-conflict` (`Skip leave days` / `Keep anyway`), and a bottom `Forecast` strip computed from `allTasks`.
+- **Hybrid Timeline & Worklog (`agile-timeline` project view + `timeline-worklog` workspace page):** Shares the pure-props `HybridTimelineGrid` engine (zero `useProjectView()` calls in workspace mode; per-project `computeStoryRollups` using each project's own final status slugs).
+  - **`Day` Zoom (`14d`):** Displays clickable numeric worklog cells (`0.5` or `1.5 · 2` for multi-contributor totals, plus note/blocker dot) atop non-interactive dashed schedule spans so tapping opens compact `Log Work` without colliding with bar drags.
+  - **`Week` (`8w`) & `Month` (`6m`) Zoom:** Renders interactive Gantt bars with drag move, edge resize, leave-conflict guard (`Skip leave days` / `Keep anyway`), and immediate `patchTaskInBundleCache` updates.
+  - **`Columns & Hierarchy` (`ColumnsPopover`):** Configurable `Group` (`Story` / `Project › Task › Subtask`, `Assignee › Task`, `Flat`), clamped `Depth` (`L1`–`L3`), and fixed-order columns (`Status`, `Assignee`, `Labels`, `Log / Est`, `Remaining`, `Dates`) persisted separately per scope (`agile:timeline-layout:v2:project` / `agile:timeline-layout:v2:workspace`).
+  - **Expandable `Day`-Zoom Person Capacity (`⤢ Expand Capacity View`):** Switches to `Day` zoom (restoring prior zoom on `⤡ Dock to Timeline`), comparing past/today `loggedDays` and future distributed `plannedLoad` against daily effective capacity, expanding member rows into member-scoped tasks (editable `Log Work` for self or Workspace Admin; read-only inspection for non-admins/Viewers), and suppressing `Free` / cross-project overload claims on partial, filtered, or single-project scopes.
 - **Time-off Modal (`timeoff-modal`):** Supports Create and Detail/Approval modes with live Before -> After weekly capacity diffs, `Open Trust` vs `Restricted Mode` enforcement, and 1-step `Waiting Approval` -> `Approved` / `Rejected` transitions.
 
 ---
 
-## Scrum & PM Dashboard & `scope.json` Surface Mapping
+## Scrum & PM Dashboard (`Pivot Reports`) & `scope.json` Surface Mapping
 
-- **Scrum & PM Dashboard (`scrum-dashboard`):** Hydrates up to `25` active projects (`4` concurrent) + workspace time-off separately, displaying `Story Completion`, `Effort Plan vs Actual`, `Effective Team Capacity`, `Attention Needed`, `Leave Approval Queue` (`leave-queue`), `Active Blockers`, and `Partial workspace scope` isolation when incomplete.
+- **Pivot Reports (`scrum-dashboard`):** Combines V1 operational weekly KPIs, `Leave Approval Queue` (`leave-queue`), and `Active Blockers` with a pure-TypeScript Generic Pivot & Flat Worklog engine (`src/shared/pivot.ts`):
+  - **Modes:** `pivot` (`Rows × Columns × Metrics`) and `flat_worklog` (monthly timesheet ledger with per-working-day non-stacking time-off expansion and formula-safe RFC-4180 `Export CSV` preserving negative numeric deltas).
+  - **Workspace Label Normalization:** Aggregates `/label/workspace/:workspaceId` by normalized `label.name`, supports `labelFilter.names` subset selection + top-level `inheritParentLabels` (BFS over `parentsByChild`, never blocked by orthogonal subtask tags), and applies deterministic `primary_first` attribution to prevent double-counting.
+  - **Forecast & Capacity Reconciliation:** Separates historical `windowLogged` vs `allTimeLogged`, `Overdue`, `Unscheduled`, and `Beyond Window` (end-of-month `24`-month horizon pro-ration), keeping `Estimate + Overrun - CompletedUnderrun === allTimeLogged + Remaining` on task-attributed axes and `Accounted = windowLogged + ApprovedTimeOff` vs `BaselineWorkingDays` (`leaves: []`).
+  - **Saved Views:** `3` read-only virtual starter presets (`Capacity by Label`, `Monthly Burn & Forecast`, `Monthly Timesheet`), up to `30` shared workspace views (`<= 64 KB`) in `config:saved-views`, and browser-local personal presets in `localStorage`.
+  - **Atomic Hydration & Partial Isolation:** Hydrates accessible non-archived projects atomically (`10` initial batch, `4`-way semaphore, delta `Load remaining (+10)`), runs decoupled operational-week vs pivot `useTimeoffData` queries (`resolveTimeoffQueryWindow`), and suppresses affirmative `Free` hints whenever workspace scope is incomplete or filtered.
 
 ### 7 Surfaces / 31 Lifecycle States (`scope.json`)
 1. `project-tree` (`agile-tree`): `loading`, `empty`, `filtered-empty`, `populated`

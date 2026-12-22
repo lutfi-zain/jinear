@@ -2,6 +2,7 @@ import "./web.css";
 import { WeekStartControl } from "@kaneo/plugin-sdk/ui";
 import { defineWeb } from "@kaneo/plugin-sdk/web";
 import { AgileTimelineView } from "./web/components/agile-timeline-view.js";
+import { HybridTimelinePage } from "./web/components/hybrid-timeline-page.js";
 import { ProjectTreeView } from "./web/components/project-tree-view.js";
 import { ScrumDashboardPage } from "./web/components/scrum-dashboard-page.js";
 import { AgileSettingsPanel } from "./web/components/settings-panel.js";
@@ -36,17 +37,29 @@ export default defineWeb({
   pages: [
     {
       id: "scrum-dashboard",
-      title: "Scrum & PM Dashboard",
+      title: "Dashboard",
       component: ScrumDashboardPage,
+    },
+    {
+      id: "timeline-worklog",
+      title: "Timeline & Worklog",
+      component: HybridTimelinePage,
     },
   ],
   settingsPanel: AgileSettingsPanel,
   commands: [
     {
       id: "open-scrum-dashboard",
-      title: "Open Scrum & PM Dashboard",
+      title: "Open Dashboard",
       run({ workspaceId, navigate }) {
         navigate(`/dashboard/workspace/${workspaceId}/plugin/kaneo-plugin-agile/scrum-dashboard`);
+      },
+    },
+    {
+      id: "open-timeline-worklog",
+      title: "Open Timeline & Worklog",
+      run({ workspaceId, navigate }) {
+        navigate(`/dashboard/workspace/${workspaceId}/plugin/kaneo-plugin-agile/timeline-worklog`);
       },
     },
     {

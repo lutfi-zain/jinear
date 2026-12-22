@@ -1,6 +1,10 @@
 import type { PluginTask } from "@kaneo/plugin-sdk/web";
 import { normalizeTaskDates } from "./dates.js";
-import type { TaskEffortDocument } from "./schemas.js";
+import {
+  RESERVED_OBJECT_KEYS,
+  type TaskEffortDocument,
+  type WorklogEntry,
+} from "./schemas.js";
 
 export type TaskRelationDTO = {
   id: string;
@@ -9,6 +13,11 @@ export type TaskRelationDTO = {
   relationType: string;
   createdAt?: string;
 };
+
+export type RollupTaskInput = Pick<
+  PluginTask,
+  "id" | "number" | "title" | "status" | "assigneeId" | "startDate" | "dueDate"
+>;
 
 export type StoryRollup = {
   planDays: number;
@@ -21,17 +30,18 @@ export type StoryRollup = {
   isParentRollup: boolean;
 };
 
-export type StoryNode = {
-  story: PluginTask;
-  children: StoryNode[];
+export type StoryNode<T extends RollupTaskInput = PluginTask> = {
+  story: T;
+  children: StoryNode<T>[];
   rollup: StoryRollup;
 };
 
-export type RollupComputationResult = {
-  roots: StoryNode[];
-  parentStories: StoryNode[];
-  standaloneTasks: StoryNode[];
-  nodeByTaskId: Map<string, StoryNode>;
+export type RollupComputationResult<T extends RollupTaskInput = PluginTask> = {
+  roots: StoryNode<T>[];
+  parentStories: StoryNode<T>[];
+  standaloneTasks: StoryNode<T>[];
+  nodeByTaskId: Map<string, StoryNode<T>>;
+  parentsByChild: Map<string, string[]>;
   allLeafTaskIds: Set<string>;
   storyLeafTaskIds: Set<string>;
 };
@@ -40,13 +50,82 @@ export function roundCentiDays(value: number): number {
   return Math.round(value * 100) / 100;
 }
 
+/**
+ * Synthesizes unified multi-user daily worklogs (`date -> userId -> WorklogEntry`).
+ * Uses `doc.worklogs[date]` when present; otherwise falls back to legacy
+ * `doc.dailyLogs[date]` attributed strictly to `entry.updatedBy || "unassigned"`.
+ */
+export function normalizeTaskWorklogs(
+  doc: TaskEffortDocument | undefined,
+): Record<string, Record<string, WorklogEntry>> {
+  const result: Record<string, Record<string, WorklogEntry>> = Object.create(null);
+  if (!doc) return result;
+
+  if (doc.worklogs) {
+    for (const date of Object.keys(doc.worklogs)) {
+      if (RESERVED_OBJECT_KEYS.has(date)) continue;
+      const byUser = doc.worklogs[date];
+      if (!byUser) continue;
+      const cleanByUser: Record<string, WorklogEntry> = Object.create(null);
+      let hasAny = false;
+      for (const userId of Object.keys(byUser)) {
+        if (RESERVED_OBJECT_KEYS.has(userId)) continue;
+        const entry = byUser[userId];
+        if (!entry) continue;
+        cleanByUser[userId] = entry;
+        hasAny = true;
+      }
+      if (hasAny) {
+        result[date] = cleanByUser;
+      }
+    }
+  }
+
+  if (doc.dailyLogs) {
+    for (const date of Object.keys(doc.dailyLogs)) {
+      if (RESERVED_OBJECT_KEYS.has(date)) continue;
+      if (Object.hasOwn(result, date)) continue;
+      const legacy = doc.dailyLogs[date];
+      if (!legacy) continue;
+      const userId =
+        legacy.updatedBy && !RESERVED_OBJECT_KEYS.has(legacy.updatedBy)
+          ? legacy.updatedBy
+          : "unassigned";
+      const cleanByUser: Record<string, WorklogEntry> = Object.create(null);
+      cleanByUser[userId] = legacy;
+      result[date] = cleanByUser;
+    }
+  }
+
+  return result;
+}
+
 export function computeTaskActualDays(doc: TaskEffortDocument | undefined): number {
   if (!doc) return 0;
+  const worklogs = normalizeTaskWorklogs(doc);
   let total = 0;
-  for (const entry of Object.values(doc.dailyLogs)) {
-    total += entry.actualDays;
+  for (const date of Object.keys(worklogs)) {
+    const byUser = worklogs[date]!;
+    for (const userId of Object.keys(byUser)) {
+      total += byUser[userId]!.actualDays;
+    }
   }
   return roundCentiDays(total);
+}
+
+export function computeTaskActualDaysByUser(
+  doc: TaskEffortDocument | undefined,
+): Record<string, number> {
+  const totals: Record<string, number> = {};
+  if (!doc) return totals;
+  const worklogs = normalizeTaskWorklogs(doc);
+  for (const date of Object.keys(worklogs)) {
+    const byUser = worklogs[date]!;
+    for (const userId of Object.keys(byUser)) {
+      totals[userId] = roundCentiDays((totals[userId] ?? 0) + byUser[userId]!.actualDays);
+    }
+  }
+  return totals;
 }
 
 export function isTaskLatestBlockerActive(
@@ -55,18 +134,21 @@ export function isTaskLatestBlockerActive(
   todayDate: string,
 ): boolean {
   if (isFinalColumn || !doc) return false;
+  const worklogs = normalizeTaskWorklogs(doc);
   let latestDate: string | null = null;
   let latestBlocker = false;
-  for (const [date, entry] of Object.entries(doc.dailyLogs)) {
-    if (date <= todayDate && (latestDate === null || date > latestDate)) {
+  for (const date of Object.keys(worklogs)) {
+    if (date > todayDate) continue;
+    if (latestDate === null || date > latestDate) {
       latestDate = date;
-      latestBlocker = entry.isBlocker;
+      const byUser = worklogs[date]!;
+      latestBlocker = Object.keys(byUser).some((uid) => Boolean(byUser[uid]?.isBlocker));
     }
   }
   return latestBlocker;
 }
 
-function compareTasksForCycleBreak(a: PluginTask, b: PluginTask): number {
+function compareTasksForCycleBreak(a: RollupTaskInput, b: RollupTaskInput): number {
   const numA = a.number ?? Number.POSITIVE_INFINITY;
   const numB = b.number ?? Number.POSITIVE_INFINITY;
   if (numA !== numB) return numA - numB;
@@ -78,15 +160,15 @@ function compareTasksForCycleBreak(a: PluginTask, b: PluginTask): number {
  * lowest `(number ?? Infinity, id)` node in any cycle and severing edges
  * re-entering it) and computes bottom-up Story roll-ups in post-order.
  */
-export function computeStoryRollups(input: {
-  allTasks: PluginTask[];
+export function computeStoryRollups<T extends RollupTaskInput = PluginTask>(input: {
+  allTasks: T[];
   relations: TaskRelationDTO[];
   effortByTaskId: Record<string, TaskEffortDocument>;
   finalStatusSlugs: Set<string>;
   todayDate: string;
-}): RollupComputationResult {
+}): RollupComputationResult<T> {
   const { allTasks, relations, effortByTaskId, finalStatusSlugs, todayDate } = input;
-  const taskById = new Map<string, PluginTask>();
+  const taskById = new Map<string, T>();
   for (const t of allTasks) taskById.set(t.id, t);
 
   const childrenByParent = new Map<string, Set<string>>();
@@ -98,62 +180,6 @@ export function computeStoryRollups(input: {
     if (rel.sourceTaskId === rel.targetTaskId) continue; // drop self-loop
     childrenByParent.get(rel.sourceTaskId)!.add(rel.targetTaskId);
   }
-
-  // Iterative cycle detection & breaking
-  const breakCycles = (): void => {
-    const state = new Map<string, 0 | 1 | 2>(); // 0=unvisited, 1=visiting, 2=done
-    const sortedIds = [...allTasks].sort(compareTasksForCycleBreak).map((t) => t.id);
-
-    for (const startId of sortedIds) {
-      if (state.get(startId) === 2) continue;
-      const stack: Array<{ id: string; iter: Iterator<string> }> = [
-        { id: startId, iter: [...(childrenByParent.get(startId) ?? [])].values() },
-      ];
-      state.set(startId, 1);
-
-      while (stack.length > 0) {
-        const top = stack[stack.length - 1]!;
-        const next = top.iter.next();
-        if (next.done) {
-          state.set(top.id, 2);
-          stack.pop();
-          continue;
-        }
-        const childId = next.value;
-        const childState = state.get(childId) ?? 0;
-        if (childState === 1) {
-          // Cycle detected: find cycle slice in stack starting at childId
-          const cycleStartIdx = stack.findIndex((frame) => frame.id === childId);
-          const cycleNodes = stack.slice(cycleStartIdx).map((f) => taskById.get(f.id)!);
-          cycleNodes.sort(compareTasksForCycleBreak);
-          const promotedRootId = cycleNodes[0]!.id;
-
-          // Sever any edge inside the cycle that points into promotedRootId
-          let edgeToSever: [string, string] | null = null;
-          for (let i = cycleStartIdx; i < stack.length; i++) {
-            const fromId = stack[i]!.id;
-            const toId = i + 1 < stack.length ? stack[i + 1]!.id : childId;
-            if (toId === promotedRootId) {
-              edgeToSever = [fromId, toId];
-              break;
-            }
-          }
-          if (!edgeToSever) {
-            edgeToSever = [top.id, childId];
-          }
-          childrenByParent.get(edgeToSever[0])?.delete(edgeToSever[1]);
-          // Restart cycle check from promotedRootId cleanly
-          if (edgeToSever[0] !== top.id) {
-            state.clear();
-            break;
-          }
-        } else if (childState === 0) {
-          state.set(childId, 1);
-          stack.push({ id: childId, iter: [...(childrenByParent.get(childId) ?? [])].values() });
-        }
-      }
-    }
-  };
 
   // Run until completely acyclic (usually 1 pass, bounded by edge count)
   for (let pass = 0; pass <= relations.length; pass++) {
@@ -204,14 +230,24 @@ export function computeStoryRollups(input: {
     }
     if (!hadCycle) break;
   }
-  void breakCycles;
 
-  // Compute in-degree after cycle breaking to identify roots
+  // Compute in-degree and deterministic parentsByChild after cycle breaking
   const inDegree = new Map<string, number>();
-  for (const t of allTasks) inDegree.set(t.id, 0);
-  for (const [, childIds] of childrenByParent) {
+  const parentsByChild = new Map<string, string[]>();
+  for (const t of allTasks) {
+    inDegree.set(t.id, 0);
+    parentsByChild.set(t.id, []);
+  }
+  for (const [parentId, childIds] of childrenByParent) {
     for (const childId of childIds) {
       inDegree.set(childId, (inDegree.get(childId) ?? 0) + 1);
+      parentsByChild.get(childId)!.push(parentId);
+    }
+  }
+  for (const [childId, parentIds] of parentsByChild) {
+    if (parentIds.length > 1) {
+      parentIds.sort((a, b) => compareTasksForCycleBreak(taskById.get(a)!, taskById.get(b)!));
+      parentsByChild.set(childId, parentIds);
     }
   }
 
@@ -321,16 +357,15 @@ export function computeStoryRollups(input: {
     }
   }
 
-  const nodeByTaskId = new Map<string, StoryNode>();
-  // Build StoryNodes iteratively (top-down from roots after DAG is guaranteed acyclic)
-  const buildNode = (taskId: string): StoryNode => {
+  const nodeByTaskId = new Map<string, StoryNode<T>>();
+  const buildNode = (taskId: string): StoryNode<T> => {
     const existing = nodeByTaskId.get(taskId);
     if (existing) return existing;
     const story = taskById.get(taskId)!;
     const childIds = [...(childrenByParent.get(taskId) ?? [])].sort((a, b) =>
       compareTasksForCycleBreak(taskById.get(a)!, taskById.get(b)!),
     );
-    const node: StoryNode = {
+    const node: StoryNode<T> = {
       story,
       children: childIds.map((cid) => buildNode(cid)),
       rollup: rollupByTaskId.get(taskId)!,
@@ -351,6 +386,7 @@ export function computeStoryRollups(input: {
     parentStories,
     standaloneTasks,
     nodeByTaskId,
+    parentsByChild,
     allLeafTaskIds,
     storyLeafTaskIds,
   };

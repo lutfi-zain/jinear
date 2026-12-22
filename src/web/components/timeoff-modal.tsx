@@ -1,6 +1,6 @@
-import { Badge, Button, Input, Label, Textarea } from "@kaneo/plugin-sdk/ui";
+import { Badge, Button, Label, Textarea } from "@kaneo/plugin-sdk/ui";
 import { useCurrentUser, usePlugin, usePreferences, useT, useToast } from "@kaneo/plugin-sdk/web";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { computeDayEffectiveCapacity } from "../../shared/capacity.js";
 import {
   addDaysUtc,
@@ -19,6 +19,8 @@ import {
 } from "../../shared/schemas.js";
 import { useAgileMutations, type WorkspaceMemberDTO } from "../hooks/use-agile-queries.js";
 import { Select } from "./daily-update-modal.js";
+import { DatePicker } from "./date-picker.js";
+import { ModalDialog } from "./modal-dialog.js";
 
 export type TimeoffModalProps = {
   open: boolean;
@@ -57,7 +59,6 @@ export function TimeoffModal({
   const prefs = usePreferences();
   const currentUser = useCurrentUser();
   const settings = sanitizeAgileSettings(plugin.settings);
-  const dialogRef = useRef<HTMLDialogElement | null>(null);
   const mutations = useAgileMutations({ workspaceId });
 
   const nonViewerMembers = members.filter((m) => m.role !== "viewer");
@@ -90,9 +91,6 @@ export function TimeoffModal({
       setStartDate(d);
       setEndDate(d);
       setNote("");
-    }
-    if (dialogRef.current && !dialogRef.current.open) {
-      dialogRef.current.showModal?.();
     }
   }, [open, existingRecord, defaultDate, initialMember]);
 
@@ -180,17 +178,6 @@ export function TimeoffModal({
     currentUser?.id,
   ]);
 
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [open, onClose]);
-
-  if (!open) return null;
-
   const handleCreate = async (initialStatus: "waiting_approval" | "approved") => {
     if (!canUpdateTasks || saving || !userId || createValidationError) return;
     const member = members.find((m) => m.id === userId);
@@ -245,36 +232,15 @@ export function TimeoffModal({
   };
 
   return (
-    <div
-      className="agile:fixed agile:inset-0 agile:z-50 agile:flex agile:items-center agile:justify-center agile:bg-black/50 agile:p-4"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
+    <ModalDialog
+      open={open}
+      onClose={onClose}
+      title={existingRecord ? t("timeoff.detailTitle") : t("timeoff.recordTitle")}
+      subtitle={restrictLeaveApprovers ? t("timeoff.restrictedHint") : t("timeoff.openTrustHint")}
+      closeLabel={t("common.close")}
+      size="md"
     >
-      <dialog
-        ref={dialogRef}
-        open={open}
-        aria-modal="true"
-        aria-label={existingRecord ? t("timeoff.detailTitle") : t("timeoff.recordTitle")}
-        onCancel={(e) => {
-          e.preventDefault();
-          onClose();
-        }}
-        className="agile:relative agile:m-0 agile:w-full agile:max-w-md agile:rounded-lg agile:border agile:border-border agile:bg-background agile:p-5 agile:text-foreground agile:shadow-lg"
-      >
       <div className="agile:space-y-3">
-        <div className="agile:flex agile:items-center agile:justify-between agile:gap-2">
-          <h3 className="agile:text-sm agile:font-semibold agile:text-balance">
-            {existingRecord ? t("timeoff.detailTitle") : t("timeoff.recordTitle")}
-          </h3>
-          <Button type="button" size="xs" variant="ghost" onClick={onClose}>
-            {t("common.close")}
-          </Button>
-        </div>
-
-        <p className="agile:text-xs agile:text-muted-foreground">
-          {restrictLeaveApprovers ? t("timeoff.restrictedHint") : t("timeoff.openTrustHint")}
-        </p>
 
         {existingRecord ? (
           <div className="agile:space-y-2 agile:rounded-md agile:border agile:border-border agile:p-3 agile:text-xs">
@@ -336,22 +302,25 @@ export function TimeoffModal({
             <div className="agile:grid agile:grid-cols-2 agile:gap-2">
               <div className="agile:space-y-1">
                 <Label htmlFor="agile-to-start">Start</Label>
-                <Input
+                <DatePicker
                   id="agile-to-start"
-                  type="date"
                   value={startDate}
+                  clearable={false}
+                  size="md"
                   disabled={!canUpdateTasks || saving}
-                  onChange={(e) => setStartDate(e.target.value)}
+                  onChange={setStartDate}
                 />
               </div>
               <div className="agile:space-y-1">
                 <Label htmlFor="agile-to-end">End</Label>
-                <Input
+                <DatePicker
                   id="agile-to-end"
-                  type="date"
                   value={endDate}
+                  clearable={false}
+                  size="md"
+                  align="right"
                   disabled={!canUpdateTasks || saving}
-                  onChange={(e) => setEndDate(e.target.value)}
+                  onChange={setEndDate}
                 />
               </div>
             </div>
@@ -440,7 +409,6 @@ export function TimeoffModal({
           )}
         </div>
       </div>
-      </dialog>
-    </div>
+    </ModalDialog>
   );
 }

@@ -11,33 +11,63 @@ import {
 import {
   calendarDateSchema,
   createHolidayBodySchema,
+  createSavedViewBodySchema,
   createTimeoffBodySchema,
   decideTimeoffBodySchema,
   patchDailyBodySchema,
   putApproversBodySchema,
   putDailyBodySchema,
   putEffortBodySchema,
+  putWorklogBodySchema,
+  safeUserIdSchema,
   summaryBatchBodySchema,
   timeoffQuerySchema,
+  updateSavedViewBodySchema,
+  upsertDashboardLayoutBodySchema,
+  upsertSavedQueryBodySchema,
+  upsertVisualizationBodySchema,
   urlSafeIdSchema,
 } from "../shared/schemas.js";
+import {
+  MCP_CONTRACT_VERSION,
+  MCP_NAMESPACE,
+  type McpRegistrationStatus,
+} from "./mcp-tools.js";
 import type { agileSettings } from "./settings.js";
 import {
+  createDashboardLayout,
   createHoliday,
+  createSavedQuery,
+  createSharedSavedView,
   createTimeoff,
+  createVisualization,
   decideTimeoff,
+  deleteDashboardLayout,
   deleteHoliday,
+  deleteSavedQuery,
+  deleteSharedSavedView,
+  deleteTaskWorklog,
   deleteTimeoff,
+  deleteVisualization,
   getApproversConfig,
   getProjectSummary,
   getProjectSummaryBatch,
   HttpDomainError,
+  listDashboardLayouts,
+  listSavedQueries,
+  listSharedSavedViews,
   listTimeoffAndHolidays,
+  listVisualizations,
   patchTaskDailyLog,
   StorageError,
   updateApproversConfig,
+  updateDashboardLayout,
+  updateSavedQuery,
+  updateSharedSavedView,
+  updateVisualization,
   upsertTaskDailyLog,
   upsertTaskEffort,
+  upsertTaskWorklog,
 } from "./storage.js";
 
 type AgileServerContext = ServerContext<unknown, typeof agileSettings>;
@@ -45,7 +75,11 @@ type AgileServerContext = ServerContext<unknown, typeof agileSettings>;
 function parseParam<T>(schema: z.ZodType<T>, raw: string, label: string): T {
   const res = schema.safeParse(raw);
   if (!res.success) {
-    throw new HttpDomainError(400, "VALIDATION_ERROR", `Invalid ${label}: ${res.error.issues[0]?.message ?? "invalid"}`);
+    throw new HttpDomainError(
+      400,
+      "VALIDATION_ERROR",
+      `Invalid ${label}: ${res.error.issues[0]?.message ?? "invalid"}`,
+    );
   }
   return res.data;
 }
@@ -68,16 +102,32 @@ async function parseJsonBody<S extends z.ZodTypeAny>(c: Context, schema: S): Pro
   return res.data as z.output<S>;
 }
 
-async function checkManageSettings(kaneo: AgileServerContext, c: Context): Promise<boolean> {
-  const guardMiddleware = kaneo.guard.workspace("workspaceId", {
-    workspace: ["manage_settings"],
-  });
+async function runGuardCheck(
+  guardMiddleware: (c: never, next: () => Promise<void>) => Promise<unknown>,
+  c: Context,
+): Promise<boolean> {
   let passed = false;
+  let probeRes: Response | undefined;
+  // Isolate probe c.res mutations so Hono never marks the live Context `c` finalized
+  const probeCtx = new Proxy(c, {
+    get(target, prop) {
+      if (prop === "res") return probeRes;
+      if (prop === "finalized") return false;
+      const val = Reflect.get(target, prop, target);
+      return typeof val === "function" ? val.bind(target) : val;
+    },
+    set(target, prop, value) {
+      if (prop === "res") {
+        probeRes = value as Response;
+        return true;
+      }
+      return Reflect.set(target, prop, value, target);
+    },
+  });
   try {
-    const result = await guardMiddleware(c as never, async () => {
+    const result = await guardMiddleware(probeCtx as never, async () => {
       passed = true;
-      // Satisfy Hono combine/every middleware expectations that c.res exists after next()
-      c.res = new Response(null, { status: 200 });
+      probeRes = new Response(null, { status: 200 });
     });
     if (passed) return true;
     if (result instanceof Response) {
@@ -106,7 +156,37 @@ async function checkManageSettings(kaneo: AgileServerContext, c: Context): Promi
   }
 }
 
-export function registerAgileRoutes(kaneo: AgileServerContext): void {
+async function checkManageSettings(kaneo: AgileServerContext, c: Context): Promise<boolean> {
+  const guardMiddleware = kaneo.guard.workspace("workspaceId", {
+    workspace: ["manage_settings"],
+  });
+  return runGuardCheck(guardMiddleware as never, c);
+}
+
+/**
+ * Task-bound Workspace Admin check for project/task routes that do not have `:workspaceId`
+ * as a URL parameter.
+ */
+async function checkTaskManageSettings(kaneo: AgileServerContext, c: Context): Promise<boolean> {
+  const guardMiddleware = kaneo.guard.task(
+    "taskId",
+    { workspace: ["manage_settings"] },
+    { projectParam: "projectId" },
+  );
+  return runGuardCheck(guardMiddleware as never, c);
+}
+
+const DEFAULT_MCP_STATUS: McpRegistrationStatus = Object.freeze({
+  hostSupported: false,
+  contractVersion: MCP_CONTRACT_VERSION,
+  namespace: MCP_NAMESPACE,
+  registeredTools: Object.freeze([]),
+});
+
+export function registerAgileRoutes(
+  kaneo: AgileServerContext,
+  mcpStatus: McpRegistrationStatus = DEFAULT_MCP_STATUS,
+): void {
   const { routes, guard, log } = kaneo;
 
   routes.onError((err, c) => {
@@ -186,7 +266,86 @@ export function registerAgileRoutes(kaneo: AgileServerContext): void {
     },
   );
 
-  // 4. PUT /projects/:projectId/tasks/:taskId/daily/:date
+  // 3b. PUT /projects/:projectId/tasks/:taskId/worklogs/:date/:userId
+  routes.put(
+    "/projects/:projectId/tasks/:taskId/worklogs/:date/:userId",
+    guard.task("taskId", { task: ["update"] }, { projectParam: "projectId" }),
+    async (c) => {
+      const workspaceId = c.get("workspaceId");
+      const actorId = c.get("userId");
+      const projectId = parseParam(urlSafeIdSchema, c.req.param("projectId"), "projectId");
+      const taskId = parseParam(urlSafeIdSchema, c.req.param("taskId"), "taskId");
+      const date = parseParam(calendarDateSchema, c.req.param("date"), "date");
+      const targetUserId = parseParam(safeUserIdSchema, c.req.param("userId"), "userId");
+
+      if (targetUserId !== actorId) {
+        const isAdmin = await checkTaskManageSettings(kaneo, c);
+        if (!isAdmin) {
+          throw new HttpDomainError(
+            403,
+            "FORBIDDEN",
+            "Only Workspace Admins can log work for another user",
+          );
+        }
+      }
+
+      const body = await parseJsonBody(c, putWorklogBodySchema);
+      const record = await upsertTaskWorklog(
+        kaneo.storage(workspaceId),
+        workspaceId,
+        projectId,
+        taskId,
+        date,
+        targetUserId,
+        actorId,
+        body,
+      );
+      return c.json({ record }, 200);
+    },
+  );
+
+  // 3c. DELETE /projects/:projectId/tasks/:taskId/worklogs/:date/:userId
+  routes.delete(
+    "/projects/:projectId/tasks/:taskId/worklogs/:date/:userId",
+    guard.task("taskId", { task: ["update"] }, { projectParam: "projectId" }),
+    async (c) => {
+      const workspaceId = c.get("workspaceId");
+      const actorId = c.get("userId");
+      const projectId = parseParam(urlSafeIdSchema, c.req.param("projectId"), "projectId");
+      const taskId = parseParam(urlSafeIdSchema, c.req.param("taskId"), "taskId");
+      const date = parseParam(calendarDateSchema, c.req.param("date"), "date");
+      const targetUserId = parseParam(safeUserIdSchema, c.req.param("userId"), "userId");
+
+      if (targetUserId !== actorId) {
+        const isAdmin = await checkTaskManageSettings(kaneo, c);
+        if (!isAdmin) {
+          throw new HttpDomainError(
+            403,
+            "FORBIDDEN",
+            "Only Workspace Admins can delete worklogs for another user",
+          );
+        }
+      }
+
+      const rawExpected = c.req.query("expectedEntryUpdatedAt");
+      const expectedEntryUpdatedAt =
+        rawExpected === undefined ? undefined : rawExpected === "null" ? null : rawExpected;
+
+      const record = await deleteTaskWorklog(
+        kaneo.storage(workspaceId),
+        workspaceId,
+        projectId,
+        taskId,
+        date,
+        targetUserId,
+        actorId,
+        expectedEntryUpdatedAt,
+      );
+      return c.json({ record }, 200);
+    },
+  );
+
+  // 4. PUT /projects/:projectId/tasks/:taskId/daily/:date (V1 alias + decoupled concurrency)
   routes.put(
     "/projects/:projectId/tasks/:taskId/daily/:date",
     guard.task("taskId", { task: ["update"] }, { projectParam: "projectId" }),
@@ -210,7 +369,7 @@ export function registerAgileRoutes(kaneo: AgileServerContext): void {
     },
   );
 
-  // 5. PATCH /projects/:projectId/tasks/:taskId/daily/:date
+  // 5. PATCH /projects/:projectId/tasks/:taskId/daily/:date (V1 alias targeting actorId)
   routes.patch(
     "/projects/:projectId/tasks/:taskId/daily/:date",
     guard.task("taskId", { task: ["update"] }, { projectParam: "projectId" }),
@@ -300,21 +459,6 @@ export function registerAgileRoutes(kaneo: AgileServerContext): void {
       const workspaceId = c.get("workspaceId");
       const actorId = c.get("userId");
       const body = await parseJsonBody(c, createTimeoffBodySchema);
-      const refToday = todayUtc();
-      if (
-        !isWithinUtcWindow(
-          body.startDate,
-          -SERVER_DATE_CUSHION_DAYS,
-          SERVER_DATE_CUSHION_DAYS,
-          refToday,
-        )
-      ) {
-        throw new HttpDomainError(
-          400,
-          "DATE_OUT_OF_RANGE",
-          "Time-off startDate must be within ±366 days of today (UTC)",
-        );
-      }
       const isAdmin = await checkManageSettings(kaneo, c);
       const record = await createTimeoff(
         kaneo.storage(workspaceId),
@@ -420,6 +564,295 @@ export function registerAgileRoutes(kaneo: AgileServerContext): void {
         body,
       );
       return c.json({ config }, 200);
+    },
+  );
+
+  // 13a. GET /workspaces/:workspaceId/views (single-doc shared saved views)
+  routes.get(
+    "/workspaces/:workspaceId/views",
+    guard.workspace("workspaceId", { workspace: ["read"] }),
+    async (c) => {
+      const workspaceId = c.get("workspaceId");
+      const result = await listSharedSavedViews(kaneo.storage(workspaceId));
+      return c.json(result, 200);
+    },
+  );
+
+  // 13b. POST /workspaces/:workspaceId/views
+  routes.post(
+    "/workspaces/:workspaceId/views",
+    guard.workspace("workspaceId", { workspace: ["read"], task: ["update"] }),
+    async (c) => {
+      const workspaceId = c.get("workspaceId");
+      const actorId = c.get("userId");
+      const body = await parseJsonBody(c, createSavedViewBodySchema);
+      const view = await createSharedSavedView(kaneo.storage(workspaceId), workspaceId, actorId, body);
+      return c.json({ view }, 201);
+    },
+  );
+
+  // 13c. PUT /workspaces/:workspaceId/views/:viewId
+  routes.put(
+    "/workspaces/:workspaceId/views/:viewId",
+    guard.workspace("workspaceId", { workspace: ["read"], task: ["update"] }),
+    async (c) => {
+      const workspaceId = c.get("workspaceId");
+      const actorId = c.get("userId");
+      const viewId = parseParam(urlSafeIdSchema, c.req.param("viewId"), "viewId");
+      const body = await parseJsonBody(c, updateSavedViewBodySchema);
+      const isAdmin = await checkManageSettings(kaneo, c);
+      const view = await updateSharedSavedView(
+        kaneo.storage(workspaceId),
+        workspaceId,
+        viewId,
+        actorId,
+        isAdmin,
+        body,
+      );
+      return c.json({ view }, 200);
+    },
+  );
+
+  // 13d. DELETE /workspaces/:workspaceId/views/:viewId
+  routes.delete(
+    "/workspaces/:workspaceId/views/:viewId",
+    guard.workspace("workspaceId", { workspace: ["read"], task: ["update"] }),
+    async (c) => {
+      const workspaceId = c.get("workspaceId");
+      const actorId = c.get("userId");
+      const viewId = parseParam(urlSafeIdSchema, c.req.param("viewId"), "viewId");
+      const isAdmin = await checkManageSettings(kaneo, c);
+      const result = await deleteSharedSavedView(
+        kaneo.storage(workspaceId),
+        workspaceId,
+        viewId,
+        actorId,
+        isAdmin,
+      );
+      return c.json(result, 200);
+    },
+  );
+
+  // 14. GET /workspaces/:workspaceId/mcp-status
+  routes.get(
+    "/workspaces/:workspaceId/mcp-status",
+    guard.workspace("workspaceId", { workspace: ["read"] }),
+    async (c) => {
+      return c.json(mcpStatus, 200);
+    },
+  );
+
+  // Helper: check if caller can share items across workspace or to other users
+  const checkCanShare = (c: Context) =>
+    runGuardCheck(
+      guard.workspace("workspaceId", { workspace: ["read"], task: ["update"] }) as never,
+      c,
+    );
+
+  // 15. Queries Library (/workspaces/:workspaceId/queries)
+  routes.get(
+    "/workspaces/:workspaceId/queries",
+    guard.workspace("workspaceId", { workspace: ["read"] }),
+    async (c) => {
+      const workspaceId = c.get("workspaceId");
+      const actorId = c.get("userId");
+      const isAdmin = await checkManageSettings(kaneo, c);
+      return c.json(await listSavedQueries(kaneo.storage(workspaceId), actorId, isAdmin), 200);
+    },
+  );
+
+  routes.post(
+    "/workspaces/:workspaceId/queries",
+    guard.workspace("workspaceId", { workspace: ["read"] }),
+    async (c) => {
+      const workspaceId = c.get("workspaceId");
+      const actorId = c.get("userId");
+      const body = await parseJsonBody(c, upsertSavedQueryBodySchema);
+      const canShare = await checkCanShare(c);
+      const query = await createSavedQuery(kaneo.storage(workspaceId), workspaceId, actorId, canShare, body);
+      return c.json({ query }, 201);
+    },
+  );
+
+  routes.put(
+    "/workspaces/:workspaceId/queries/:queryId",
+    guard.workspace("workspaceId", { workspace: ["read"] }),
+    async (c) => {
+      const workspaceId = c.get("workspaceId");
+      const actorId = c.get("userId");
+      const queryId = parseParam(urlSafeIdSchema, c.req.param("queryId"), "queryId");
+      const body = await parseJsonBody(c, upsertSavedQueryBodySchema);
+      const [isAdmin, canShare] = await Promise.all([
+        checkManageSettings(kaneo, c),
+        checkCanShare(c),
+      ]);
+      const query = await updateSavedQuery(
+        kaneo.storage(workspaceId),
+        workspaceId,
+        queryId,
+        actorId,
+        isAdmin,
+        canShare,
+        body,
+      );
+      return c.json({ query }, 200);
+    },
+  );
+
+  routes.delete(
+    "/workspaces/:workspaceId/queries/:queryId",
+    guard.workspace("workspaceId", { workspace: ["read"] }),
+    async (c) => {
+      const workspaceId = c.get("workspaceId");
+      const actorId = c.get("userId");
+      const queryId = parseParam(urlSafeIdSchema, c.req.param("queryId"), "queryId");
+      const isAdmin = await checkManageSettings(kaneo, c);
+      return c.json(
+        await deleteSavedQuery(kaneo.storage(workspaceId), workspaceId, queryId, actorId, isAdmin),
+        200,
+      );
+    },
+  );
+
+  // 16. Visualizations Library (/workspaces/:workspaceId/visualizations)
+  routes.get(
+    "/workspaces/:workspaceId/visualizations",
+    guard.workspace("workspaceId", { workspace: ["read"] }),
+    async (c) => {
+      const workspaceId = c.get("workspaceId");
+      const actorId = c.get("userId");
+      const isAdmin = await checkManageSettings(kaneo, c);
+      return c.json(await listVisualizations(kaneo.storage(workspaceId), actorId, isAdmin), 200);
+    },
+  );
+
+  routes.post(
+    "/workspaces/:workspaceId/visualizations",
+    guard.workspace("workspaceId", { workspace: ["read"] }),
+    async (c) => {
+      const workspaceId = c.get("workspaceId");
+      const actorId = c.get("userId");
+      const body = await parseJsonBody(c, upsertVisualizationBodySchema);
+      const canShare = await checkCanShare(c);
+      const visualization = await createVisualization(
+        kaneo.storage(workspaceId),
+        workspaceId,
+        actorId,
+        canShare,
+        body,
+      );
+      return c.json({ visualization }, 201);
+    },
+  );
+
+  routes.put(
+    "/workspaces/:workspaceId/visualizations/:vizId",
+    guard.workspace("workspaceId", { workspace: ["read"] }),
+    async (c) => {
+      const workspaceId = c.get("workspaceId");
+      const actorId = c.get("userId");
+      const vizId = parseParam(urlSafeIdSchema, c.req.param("vizId"), "vizId");
+      const body = await parseJsonBody(c, upsertVisualizationBodySchema);
+      const [isAdmin, canShare] = await Promise.all([
+        checkManageSettings(kaneo, c),
+        checkCanShare(c),
+      ]);
+      const visualization = await updateVisualization(
+        kaneo.storage(workspaceId),
+        workspaceId,
+        vizId,
+        actorId,
+        isAdmin,
+        canShare,
+        body,
+      );
+      return c.json({ visualization }, 200);
+    },
+  );
+
+  routes.delete(
+    "/workspaces/:workspaceId/visualizations/:vizId",
+    guard.workspace("workspaceId", { workspace: ["read"] }),
+    async (c) => {
+      const workspaceId = c.get("workspaceId");
+      const actorId = c.get("userId");
+      const vizId = parseParam(urlSafeIdSchema, c.req.param("vizId"), "vizId");
+      const isAdmin = await checkManageSettings(kaneo, c);
+      return c.json(
+        await deleteVisualization(kaneo.storage(workspaceId), workspaceId, vizId, actorId, isAdmin),
+        200,
+      );
+    },
+  );
+
+  // 17. Dashboard Layouts (/workspaces/:workspaceId/dashboards)
+  routes.get(
+    "/workspaces/:workspaceId/dashboards",
+    guard.workspace("workspaceId", { workspace: ["read"] }),
+    async (c) => {
+      const workspaceId = c.get("workspaceId");
+      const actorId = c.get("userId");
+      const isAdmin = await checkManageSettings(kaneo, c);
+      return c.json(await listDashboardLayouts(kaneo.storage(workspaceId), actorId, isAdmin), 200);
+    },
+  );
+
+  routes.post(
+    "/workspaces/:workspaceId/dashboards",
+    guard.workspace("workspaceId", { workspace: ["read"] }),
+    async (c) => {
+      const workspaceId = c.get("workspaceId");
+      const actorId = c.get("userId");
+      const body = await parseJsonBody(c, upsertDashboardLayoutBodySchema);
+      const canShare = await checkCanShare(c);
+      const dashboard = await createDashboardLayout(
+        kaneo.storage(workspaceId),
+        workspaceId,
+        actorId,
+        canShare,
+        body,
+      );
+      return c.json({ dashboard }, 201);
+    },
+  );
+
+  routes.put(
+    "/workspaces/:workspaceId/dashboards/:dashId",
+    guard.workspace("workspaceId", { workspace: ["read"] }),
+    async (c) => {
+      const workspaceId = c.get("workspaceId");
+      const actorId = c.get("userId");
+      const dashId = parseParam(urlSafeIdSchema, c.req.param("dashId"), "dashId");
+      const body = await parseJsonBody(c, upsertDashboardLayoutBodySchema);
+      const [isAdmin, canShare] = await Promise.all([
+        checkManageSettings(kaneo, c),
+        checkCanShare(c),
+      ]);
+      const dashboard = await updateDashboardLayout(
+        kaneo.storage(workspaceId),
+        workspaceId,
+        dashId,
+        actorId,
+        isAdmin,
+        canShare,
+        body,
+      );
+      return c.json({ dashboard }, 200);
+    },
+  );
+
+  routes.delete(
+    "/workspaces/:workspaceId/dashboards/:dashId",
+    guard.workspace("workspaceId", { workspace: ["read"] }),
+    async (c) => {
+      const workspaceId = c.get("workspaceId");
+      const actorId = c.get("userId");
+      const dashId = parseParam(urlSafeIdSchema, c.req.param("dashId"), "dashId");
+      const isAdmin = await checkManageSettings(kaneo, c);
+      return c.json(
+        await deleteDashboardLayout(kaneo.storage(workspaceId), workspaceId, dashId, actorId, isAdmin),
+        200,
+      );
     },
   );
 }

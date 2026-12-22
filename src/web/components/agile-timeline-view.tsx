@@ -1,5 +1,6 @@
 import { Badge, Button, Skeleton } from "@kaneo/plugin-sdk/ui";
 import {
+  useCurrentUser,
   useOpenTask,
   usePlugin,
   usePreferences,
@@ -8,23 +9,39 @@ import {
   useT,
   useToast,
   useUpdateTask,
+  type PluginProjectColumn,
   type PluginTask,
   type ProjectViewProps,
 } from "@kaneo/plugin-sdk/web";
-import { useMemo, useRef, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { computeDayEffectiveCapacity, distributePlanDaysOverSpan } from "../../shared/capacity.js";
 import {
   addDaysUtc,
   addMonthsUtc,
   diffDaysUtc,
   eachDayUtc,
+  isValidCalendarDate,
   normalizeTaskDates,
   startOfMonthUtc,
   startOfWeekUtc,
   todayLocal,
 } from "../../shared/dates.js";
-import { computeStoryRollups, roundCentiDays } from "../../shared/rollup.js";
-import { sanitizeAgileSettings, type HolidayRecord, type TimeoffRecord } from "../../shared/schemas.js";
+import type { WorkspaceLabelDTO } from "../../shared/pivot.js";
+import {
+  computeStoryRollups,
+  normalizeTaskWorklogs,
+  roundCentiDays,
+  type RollupComputationResult,
+  type TaskRelationDTO,
+} from "../../shared/rollup.js";
+import {
+  getEffectivePlanUpdatedAt,
+  sanitizeAgileSettings,
+  type HolidayRecord,
+  type TaskEffortDocument,
+  type TimeoffRecord,
+} from "../../shared/schemas.js";
 import {
   computeInitialPlanDaysForUnscheduledDrop,
   hasBlockingLeaveOrHoliday,
@@ -32,18 +49,35 @@ import {
   snapWeekendDropToWorkingDay,
 } from "../../shared/timeline-math.js";
 import {
+  patchTaskInBundleCache,
   useAgileMutations,
   useProjectRelations,
   useProjectSummary,
   useTimeoffData,
   useWorkspaceCapabilities,
+  useWorkspaceLabels,
   useWorkspaceMembers,
+  type WorkspaceCapabilitiesDTO,
+  type WorkspaceMemberDTO,
+  type WorkspaceProjectDTO,
 } from "../hooks/use-agile-queries.js";
+import {
+  allowedGroupLevelsForScope,
+  loadTimelineLayout,
+  saveTimelineLayout,
+  TIMELINE_COLUMN_OPTIONS,
+  type TimelineColumnKey,
+  type TimelineGroupLevel,
+  type TimelineLayoutConfig,
+  type TimelineScope,
+} from "./columns-popover.js";
+import { AssigneePopover } from "./assignee-popover.js";
 import { DailyUpdateModal } from "./daily-update-modal.js";
+import { DateRangePicker } from "./date-picker.js";
+import { MultiSelectDropdown } from "./multi-select-dropdown.js";
 import { TimeoffModal } from "./timeoff-modal.js";
 
 type ZoomScale = "day" | "week" | "month";
-type GroupMode = "story" | "assignee";
 
 type Bucket = {
   key: string;
@@ -60,6 +94,23 @@ type PendingConflict = {
   candidateStart: string;
   candidateEnd: string;
   isUnscheduledZeroPlan: boolean;
+};
+
+export type HybridTimelineGridProps = {
+  scope: TimelineScope;
+  workspaceId: string;
+  projects: WorkspaceProjectDTO[];
+  tasks: PluginTask[];
+  allTasks: PluginTask[];
+  relationsByProjectId: Record<string, TaskRelationDTO[]>;
+  effortByTaskId: Record<string, TaskEffortDocument>;
+  columnsByProjectId: Record<string, PluginProjectColumn[]>;
+  workspaceLabels: WorkspaceLabelDTO[];
+  members: WorkspaceMemberDTO[];
+  capabilities?: WorkspaceCapabilitiesDTO;
+  truncated?: boolean;
+  workspaceComplete?: boolean;
+  isFiltered?: boolean;
 };
 
 const WEEKDAY_SHORT = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"] as const;
@@ -134,30 +185,74 @@ function getCellLeaveState(
   };
 }
 
-export function AgileTimelineView({ workspaceId, projectId }: ProjectViewProps) {
+function formatNumericDay(val: number): string {
+  return Number.isInteger(val) ? val.toFixed(0) : val.toFixed(1);
+}
+
+function hasAnyWorklogInWindow(
+  doc: TaskEffortDocument | undefined,
+  windowFrom: string,
+  windowTo: string,
+): boolean {
+  if (!doc) return false;
+  const normalized = normalizeTaskWorklogs(doc);
+  for (const [date, byUser] of Object.entries(normalized)) {
+    if (date < windowFrom || date > windowTo) continue;
+    for (const entry of Object.values(byUser)) {
+      if (entry.actualDays > 0 || entry.note.trim().length > 0 || entry.isBlocker) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+export function HybridTimelineGrid({
+  scope,
+  workspaceId,
+  projects,
+  tasks,
+  allTasks,
+  relationsByProjectId,
+  effortByTaskId,
+  columnsByProjectId,
+  workspaceLabels,
+  members,
+  capabilities,
+  truncated = false,
+  workspaceComplete = false,
+  isFiltered = false,
+}: HybridTimelineGridProps) {
   const t = useT();
   const toast = useToast();
   const openTask = useOpenTask();
   const updateTask = useUpdateTask();
+  const queryClient = useQueryClient();
   const plugin = usePlugin();
   const prefs = usePreferences();
+  const currentUser = useCurrentUser();
   const settings = sanitizeAgileSettings(plugin.settings);
   const localToday = todayLocal();
 
-  const { tasks, allTasks, isLoading: viewLoading, error: viewError } = useProjectView();
-  const projectQuery = useProject(projectId);
-  const relationsQuery = useProjectRelations(projectId);
-  const membersQuery = useWorkspaceMembers(workspaceId);
-  const capsQuery = useWorkspaceCapabilities(workspaceId);
-  const summaryQuery = useProjectSummary(
-    workspaceId,
-    projectId,
-    allTasks.map((item) => item.id),
-  );
-
   const [scale, setScale] = useState<ZoomScale>("day");
-  const [groupMode, setGroupMode] = useState<GroupMode>("story");
-  const [anchorDate, setAnchorDate] = useState<string>(() => addDaysUtc(localToday, -3));
+  const [layout, setLayout] = useState<TimelineLayoutConfig>(() => loadTimelineLayout(scope));
+  const [rangeOffset, setRangeOffset] = useState<{ before: number; after: number }>({
+    before: 14,
+    after: 28,
+  });
+  const [customRange, setCustomRange] = useState<{ from: string; to: string }>({
+    from: "",
+    to: "",
+  });
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const capacityScrollRef = useRef<HTMLDivElement>(null);
+  const savedScrollLeftRef = useRef<number>(0);
+  const todayColRef = useRef<HTMLDivElement>(null);
+  const pendingPrependWidthRef = useRef<number | null>(null);
+  const autoScrolledScaleRef = useRef<string | null>(null);
+  const [expandedCapacityMembers, setExpandedCapacityMembers] = useState<Record<string, boolean>>(
+    {},
+  );
   const [unscheduledOpen, setUnscheduledOpen] = useState(false);
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
   const [dragTaskId, setDragTaskId] = useState<string | null>(null);
@@ -178,7 +273,13 @@ export function AgileTimelineView({ workspaceId, projectId }: ProjectViewProps) 
   const resizeMovedRef = useRef(false);
   const dragEndedAtRef = useRef<number>(0);
   const [conflict, setConflict] = useState<PendingConflict | null>(null);
-  const [dailyModal, setDailyModal] = useState<{ task: PluginTask; date: string } | null>(null);
+  const [dailyModal, setDailyModal] = useState<{
+    task: PluginTask;
+    date: string;
+    compactMode: boolean;
+    targetUserId?: string;
+    readOnly?: boolean;
+  } | null>(null);
   const [timeoffModal, setTimeoffModal] = useState<{
     open: boolean;
     record?: TimeoffRecord | null;
@@ -186,22 +287,81 @@ export function AgileTimelineView({ workspaceId, projectId }: ProjectViewProps) 
     defaultDate?: string;
   }>({ open: false });
 
-  // Compute visible date buckets
+  const hasCustomRange =
+    isValidCalendarDate(customRange.from) &&
+    isValidCalendarDate(customRange.to) &&
+    customRange.from <= customRange.to;
+
+  // Compute visible date buckets (custom range OR infinite horizontal scroll window)
   const buckets = useMemo<Bucket[]>(() => {
+    if (hasCustomRange) {
+      const clampedTo =
+        diffDaysUtc(customRange.from, customRange.to) > 365
+          ? addDaysUtc(customRange.from, 365)
+          : customRange.to;
+      if (scale === "day") {
+        return eachDayUtc(customRange.from, clampedTo).map((d) => ({
+          key: d,
+          startDate: d,
+          endDate: d,
+          label: d.slice(8),
+          subLabel: d === localToday ? "Today" : weekdayShort(d),
+          isTodayBucket: d === localToday,
+        }));
+      }
+      if (scale === "week") {
+        const start = startOfWeekUtc(customRange.from, prefs.weekStartsOn);
+        const list: Bucket[] = [];
+        let cursor = start;
+        while (cursor <= clampedTo && list.length < 53) {
+          const end = addDaysUtc(cursor, 6);
+          list.push({
+            key: cursor,
+            startDate: cursor,
+            endDate: end,
+            label: cursor.slice(5),
+            subLabel: "Week",
+            isTodayBucket: cursor <= localToday && localToday <= end,
+          });
+          cursor = addDaysUtc(cursor, 7);
+        }
+        return list;
+      }
+      const start = startOfMonthUtc(customRange.from);
+      const list: Bucket[] = [];
+      let cursor = start;
+      while (cursor <= clampedTo && list.length < 24) {
+        const end = addDaysUtc(addMonthsUtc(cursor, 1), -1);
+        list.push({
+          key: cursor,
+          startDate: cursor,
+          endDate: end,
+          label: cursor.slice(0, 7),
+          subLabel: "Month",
+          isTodayBucket: cursor <= localToday && localToday <= end,
+        });
+        cursor = addMonthsUtc(cursor, 1);
+      }
+      return list;
+    }
+
     if (scale === "day") {
-      const days = eachDayUtc(anchorDate, addDaysUtc(anchorDate, 13));
-      return days.map((d) => ({
+      const from = addDaysUtc(localToday, -rangeOffset.before);
+      const to = addDaysUtc(localToday, rangeOffset.after);
+      return eachDayUtc(from, to).map((d) => ({
         key: d,
         startDate: d,
         endDate: d,
         label: d.slice(8),
-        subLabel: d === localToday ? `${weekdayShort(d)} · Today` : weekdayShort(d),
+        subLabel: d === localToday ? "Today" : weekdayShort(d),
         isTodayBucket: d === localToday,
       }));
     }
     if (scale === "week") {
-      const start = startOfWeekUtc(anchorDate, prefs.weekStartsOn);
-      return Array.from({ length: 8 }, (_, idx) => {
+      const todayWeekStart = startOfWeekUtc(localToday, prefs.weekStartsOn);
+      const totalWeeks = rangeOffset.before + rangeOffset.after + 1;
+      const start = addDaysUtc(todayWeekStart, -rangeOffset.before * 7);
+      return Array.from({ length: totalWeeks }, (_, idx) => {
         const s = addDaysUtc(start, idx * 7);
         const e = addDaysUtc(s, 6);
         return {
@@ -214,11 +374,12 @@ export function AgileTimelineView({ workspaceId, projectId }: ProjectViewProps) 
         };
       });
     }
-    const start = startOfMonthUtc(anchorDate);
-    return Array.from({ length: 6 }, (_, idx) => {
+    const todayMonthStart = startOfMonthUtc(localToday);
+    const totalMonths = rangeOffset.before + rangeOffset.after + 1;
+    const start = addMonthsUtc(todayMonthStart, -rangeOffset.before);
+    return Array.from({ length: totalMonths }, (_, idx) => {
       const s = addMonthsUtc(start, idx);
-      const nextMonth = addMonthsUtc(s, 1);
-      const e = addDaysUtc(nextMonth, -1);
+      const e = addDaysUtc(addMonthsUtc(s, 1), -1);
       return {
         key: s,
         startDate: s,
@@ -228,49 +389,130 @@ export function AgileTimelineView({ workspaceId, projectId }: ProjectViewProps) 
         isTodayBucket: s <= localToday && localToday <= e,
       };
     });
-  }, [scale, anchorDate, prefs.weekStartsOn, localToday]);
+  }, [scale, rangeOffset, customRange.from, customRange.to, hasCustomRange, prefs.weekStartsOn, localToday]);
+
+  const colWidthPx = scale === "day" ? 56 : scale === "week" ? 96 : 116;
+  const trackWidthPx = buckets.length * colWidthPx;
 
   const windowFrom = buckets[0]?.startDate ?? localToday;
   const windowTo = buckets[buckets.length - 1]?.endDate ?? localToday;
   const timeoffQuery = useTimeoffData(workspaceId, windowFrom, windowTo);
 
-  const project = projectQuery.data;
-  const finalStatusSlugs = useMemo(
-    () => new Set((project?.columns ?? []).filter((c) => c.isFinal).map((c) => c.slug)),
-    [project?.columns],
-  );
-  const canUpdateTasks = Boolean(capsQuery.data?.updateTasks);
-  const canUpdateProjects = Boolean(capsQuery.data?.updateProjects);
-  const canManageSettings = Boolean(capsQuery.data?.manageSettings);
+  const canUpdateTasks = Boolean(capabilities?.updateTasks);
+  const canUpdateProjects = Boolean(capabilities?.updateProjects);
+  const canManageSettings = Boolean(capabilities?.manageSettings);
+
+  const projectSlugById = useMemo(() => {
+    const map: Record<string, string> = {};
+    for (const p of projects) map[p.id] = p.slug;
+    return map;
+  }, [projects]);
+
+  const tasksByProjectId = useMemo(() => {
+    const map: Record<string, PluginTask[]> = {};
+    for (const task of allTasks) {
+      const list = map[task.projectId] ?? [];
+      list.push(task);
+      map[task.projectId] = list;
+    }
+    return map;
+  }, [allTasks]);
+
+  const finalStatusSlugsByProjectId = useMemo(() => {
+    const map: Record<string, Set<string>> = {};
+    for (const [pid, cols] of Object.entries(columnsByProjectId)) {
+      map[pid] = new Set(cols.filter((c) => c.isFinal).map((c) => c.slug));
+    }
+    return map;
+  }, [columnsByProjectId]);
+
+  const statusNameByProjectAndSlug = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const [pid, cols] of Object.entries(columnsByProjectId)) {
+      for (const col of cols) {
+        map.set(`${pid}:${col.slug}`, col.name);
+      }
+    }
+    return map;
+  }, [columnsByProjectId]);
+
+  // Run computeStoryRollups PER PROJECT using each project's own final status slugs
+  const rollupsByProjectId = useMemo(() => {
+    const map = new Map<string, RollupComputationResult<PluginTask>>();
+    const projectIds = new Set<string>([
+      ...projects.map((p) => p.id),
+      ...Object.keys(tasksByProjectId),
+    ]);
+    for (const pid of projectIds) {
+      const pTasks = tasksByProjectId[pid] ?? [];
+      const pRels = relationsByProjectId[pid] ?? [];
+      const pFinals = finalStatusSlugsByProjectId[pid] ?? new Set<string>();
+      map.set(
+        pid,
+        computeStoryRollups({
+          allTasks: pTasks,
+          relations: pRels,
+          effortByTaskId,
+          finalStatusSlugs: pFinals,
+          todayDate: localToday,
+        }),
+      );
+    }
+    return map;
+  }, [
+    projects,
+    tasksByProjectId,
+    relationsByProjectId,
+    effortByTaskId,
+    finalStatusSlugsByProjectId,
+    localToday,
+  ]);
+
+  const allLeafTaskIdSet = useMemo(() => {
+    const set = new Set<string>();
+    for (const r of rollupsByProjectId.values()) {
+      for (const id of r.allLeafTaskIds) set.add(id);
+    }
+    return set;
+  }, [rollupsByProjectId]);
+
+  const getNodeRollup = (task: PluginTask) =>
+    rollupsByProjectId.get(task.projectId)?.nodeByTaskId.get(task.id)?.rollup;
+
+  const isParentRollupTask = (task: PluginTask) => Boolean(getNodeRollup(task)?.isParentRollup);
+
+  const isTaskDone = (task: PluginTask) =>
+    Boolean(finalStatusSlugsByProjectId[task.projectId]?.has(task.status));
+
+  const labelsByTaskId = useMemo(() => {
+    const map = new Map<string, string[]>();
+    for (const lbl of workspaceLabels) {
+      if (!lbl.taskId) continue;
+      const list = map.get(lbl.taskId) ?? [];
+      list.push(lbl.name);
+      map.set(lbl.taskId, list);
+    }
+    return map;
+  }, [workspaceLabels]);
+
+  const defaultProjectId = projects[0]?.id ?? allTasks[0]?.projectId ?? "";
+  const defaultProjectTasks = tasksByProjectId[defaultProjectId] ?? allTasks;
+  const defaultFinalSlugs = finalStatusSlugsByProjectId[defaultProjectId] ?? new Set<string>();
 
   const mutations = useAgileMutations({
     workspaceId,
-    projectId,
-    allTasks,
-    finalStatusSlugs,
+    projectId: defaultProjectId,
+    allTasks: defaultProjectTasks,
+    finalStatusSlugs: defaultFinalSlugs,
     mirrorCustomFields: settings.mirrorCustomFields,
     canUpdateProjects,
   });
 
-  const effortByTaskId = summaryQuery.data?.tasks ?? {};
   const leaves = timeoffQuery.data?.entries ?? [];
   const holidays = timeoffQuery.data?.holidays ?? [];
-  const members = membersQuery.data ?? [];
   const nonViewerMembers = useMemo(() => members.filter((m) => m.role !== "viewer"), [members]);
 
-  const rollups = useMemo(
-    () =>
-      computeStoryRollups({
-        allTasks,
-        relations: relationsQuery.data ?? [],
-        effortByTaskId,
-        finalStatusSlugs,
-        todayDate: localToday,
-      }),
-    [allTasks, relationsQuery.data, effortByTaskId, finalStatusSlugs, localToday],
-  );
-
-  // Per-member dynamic workload forecast aligned with timeline buckets (computed over full allTasks)
+  // Per-member dynamic workload forecast aligned with timeline buckets
   const memberForecasts = useMemo(() => {
     const loadByMemberDay = new Map<string, Map<string, number>>();
     const ensureMap = (key: string) => {
@@ -282,11 +524,10 @@ export function AgileTimelineView({ workspaceId, projectId }: ProjectViewProps) 
       return m;
     };
 
-    for (const leafId of rollups.allLeafTaskIds) {
-      const task = allTasks.find((item) => item.id === leafId);
-      if (!task) continue;
+    for (const task of allTasks) {
+      if (!allLeafTaskIdSet.has(task.id)) continue;
       const norm = normalizeTaskDates(task);
-      const doc = effortByTaskId[leafId];
+      const doc = effortByTaskId[task.id];
       if (!norm || !doc || doc.planDays <= 0) continue;
       const dist = distributePlanDaysOverSpan({
         planDays: doc.planDays,
@@ -361,7 +602,7 @@ export function AgileTimelineView({ workspaceId, projectId }: ProjectViewProps) 
     return rows;
   }, [
     buckets,
-    rollups.allLeafTaskIds,
+    allLeafTaskIdSet,
     allTasks,
     effortByTaskId,
     settings.workingDays,
@@ -372,13 +613,40 @@ export function AgileTimelineView({ workspaceId, projectId }: ProjectViewProps) 
     t,
   ]);
 
-  if (
-    viewLoading ||
-    projectQuery.isLoading ||
-    relationsQuery.isLoading ||
-    summaryQuery.isLoading ||
-    timeoffQuery.isLoading
-  ) {
+  // Preserve scroll position when prepending earlier buckets during infinite horizontal scroll
+  useLayoutEffect(() => {
+    const prevWidth = pendingPrependWidthRef.current;
+    if (prevWidth === null) return;
+    pendingPrependWidthRef.current = null;
+    const activeEl = layout.viewMode === "capacity" ? capacityScrollRef.current : scrollRef.current;
+    if (activeEl) {
+      activeEl.scrollLeft += activeEl.scrollWidth - prevWidth;
+      savedScrollLeftRef.current = activeEl.scrollLeft;
+    }
+  }, [buckets.length, layout.viewMode]);
+
+  // Preserve horizontal scroll position when switching between Timeline and Capacity views
+  useLayoutEffect(() => {
+    const activeEl = layout.viewMode === "capacity" ? capacityScrollRef.current : scrollRef.current;
+    if (activeEl && savedScrollLeftRef.current > 0) {
+      activeEl.scrollLeft = savedScrollLeftRef.current;
+    }
+  }, [layout.viewMode]);
+
+  // Center/reveal Today column once on initial load or scale change
+  useEffect(() => {
+    if (timeoffQuery.isLoading || hasCustomRange || buckets.length === 0) return;
+    if (autoScrolledScaleRef.current === scale) return;
+    const activeEl = layout.viewMode === "capacity" ? capacityScrollRef.current : scrollRef.current;
+    const todayIdx = buckets.findIndex((b) => b.isTodayBucket);
+    if (!activeEl || todayIdx < 0) return;
+    autoScrolledScaleRef.current = scale;
+    const targetLeft = Math.max(0, todayIdx * colWidthPx - Math.max(colWidthPx * 2, 100));
+    activeEl.scrollLeft = targetLeft;
+    savedScrollLeftRef.current = targetLeft;
+  }, [timeoffQuery.isLoading, hasCustomRange, buckets, scale, colWidthPx, layout.viewMode]);
+
+  if (timeoffQuery.isLoading) {
     return (
       <div className="agile:space-y-2 agile:p-4" data-testid="timeline-loading">
         <Skeleton className="agile:h-10 agile:w-full" />
@@ -387,22 +655,11 @@ export function AgileTimelineView({ workspaceId, projectId }: ProjectViewProps) 
     );
   }
 
-  if (viewError || projectQuery.error || relationsQuery.error || summaryQuery.error || timeoffQuery.error) {
+  if (timeoffQuery.error) {
     return (
       <div className="agile:flex agile:flex-col agile:items-center agile:gap-2 agile:p-8 agile:text-sm">
         <p>Failed to load Agile Timeline.</p>
-        <Button
-          type="button"
-          size="sm"
-          variant="outline"
-          onClick={() =>
-            void Promise.all([
-              relationsQuery.refetch(),
-              summaryQuery.refetch(),
-              timeoffQuery.refetch(),
-            ])
-          }
-        >
+        <Button type="button" size="sm" variant="outline" onClick={() => void timeoffQuery.refetch()}>
           {t("common.retry")}
         </Button>
       </div>
@@ -410,14 +667,17 @@ export function AgileTimelineView({ workspaceId, projectId }: ProjectViewProps) 
   }
 
   const unscheduledTasks = allTasks.filter(
-    (item) =>
-      !normalizeTaskDates(item) &&
-      !rollups.nodeByTaskId.get(item.id)?.rollup.isParentRollup,
+    (item) => !normalizeTaskDates(item) && !isParentRollupTask(item),
   );
   const scheduledAllCount = allTasks.length - unscheduledTasks.length;
   const visibleIds = new Set(tasks.map((item) => item.id));
-  const visibleScheduledTasks = tasks.filter((item) => Boolean(normalizeTaskDates(item)));
-  const visibleParentStories = rollups.parentStories.filter(
+  const isTaskVisibleInGrid = (item: PluginTask) =>
+    Boolean(normalizeTaskDates(item)) ||
+    hasAnyWorklogInWindow(effortByTaskId[item.id], windowFrom, windowTo);
+
+  const visibleScheduledTasks = tasks.filter(isTaskVisibleInGrid);
+  const allParentStories = Array.from(rollupsByProjectId.values()).flatMap((r) => r.parentStories);
+  const visibleParentStories = allParentStories.filter(
     (storyNode) =>
       visibleIds.has(storyNode.story.id) || storyNode.children.some((c) => visibleIds.has(c.story.id)),
   );
@@ -427,17 +687,85 @@ export function AgileTimelineView({ workspaceId, projectId }: ProjectViewProps) 
     setCollapsedGroups((prev) => ({ ...prev, [key]: !prev[key] }));
   };
 
-  const switchScale = (next: ZoomScale) => {
-    setScale(next);
-    if (next === "day") setAnchorDate(addDaysUtc(localToday, -3));
-    else if (next === "week") setAnchorDate(startOfWeekUtc(localToday, prefs.weekStartsOn));
-    else setAnchorDate(startOfMonthUtc(localToday));
+  const activeCols = layout.columns;
+  const leftWidthPx = Math.min(580, 220 + activeCols.length * 70);
+  const showCrossProjectClaims = scope === "workspace" && workspaceComplete && !isFiltered;
+  const capacityLeftWidthPx = showCrossProjectClaims ? 360 : 284;
+
+  const scrollToToday = () => {
+    if (hasCustomRange && !buckets.some((b) => b.isTodayBucket)) {
+      setCustomRange({ from: "", to: "" });
+      autoScrolledScaleRef.current = null;
+      return;
+    }
+    const activeEl = layout.viewMode === "capacity" ? capacityScrollRef.current : scrollRef.current;
+    const todayIdx = buckets.findIndex((b) => b.isTodayBucket);
+    if (!activeEl || todayIdx < 0) return;
+    const targetLeft = Math.max(0, todayIdx * colWidthPx - Math.max(colWidthPx * 2, 100));
+    savedScrollLeftRef.current = targetLeft;
+    if (typeof activeEl.scrollTo === "function") {
+      activeEl.scrollTo({ left: targetLeft, behavior: "smooth" });
+    } else {
+      activeEl.scrollLeft = targetLeft;
+    }
   };
 
-  const pan = (dir: -1 | 1) => {
-    if (scale === "day") setAnchorDate((d) => addDaysUtc(d, dir * 7));
-    else if (scale === "week") setAnchorDate((d) => addDaysUtc(d, dir * 28));
-    else setAnchorDate((d) => addMonthsUtc(d, dir * 3));
+  const handleInfiniteScroll = (el: HTMLDivElement | null) => {
+    if (!el) return;
+    savedScrollLeftRef.current = el.scrollLeft;
+    if (hasCustomRange || el.clientWidth <= 0) return;
+
+    const maxBefore = scale === "day" ? 180 : scale === "week" ? 36 : 12;
+    const maxAfter = scale === "day" ? 180 : scale === "week" ? 36 : 12;
+    const chunk = scale === "day" ? 14 : scale === "week" ? 6 : 4;
+
+    if (el.scrollLeft < 180 && pendingPrependWidthRef.current === null && rangeOffset.before < maxBefore) {
+      pendingPrependWidthRef.current = el.scrollWidth;
+      setRangeOffset((prev) => ({
+        ...prev,
+        before: Math.min(maxBefore, prev.before + chunk),
+      }));
+    } else if (
+      el.scrollWidth - el.scrollLeft - el.clientWidth < 180 &&
+      rangeOffset.after < maxAfter
+    ) {
+      setRangeOffset((prev) => ({
+        ...prev,
+        after: Math.min(maxAfter, prev.after + chunk),
+      }));
+    }
+  };
+
+  const handleCapacityScroll = () => handleInfiniteScroll(capacityScrollRef.current);
+  const handleTimelineScroll = () => handleInfiniteScroll(scrollRef.current);
+
+  const handleAssignTask = async (task: PluginTask, nextAssigneeId: string | null) => {
+    const nextMember = nextAssigneeId ? members.find((m) => m.id === nextAssigneeId) : undefined;
+    try {
+      await updateTask(task.id, { assigneeId: nextAssigneeId });
+      patchTaskInBundleCache(queryClient, workspaceId, task.projectId, task.id, {
+        assigneeId: nextAssigneeId,
+        assigneeName: nextMember?.name ?? null,
+      });
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Failed to update assignee");
+    }
+  };
+
+  const switchScale = (next: ZoomScale) => {
+    setScale(next);
+    autoScrolledScaleRef.current = null;
+    if (next === "day") setRangeOffset({ before: 14, after: 28 });
+    else if (next === "week") setRangeOffset({ before: 6, after: 12 });
+    else setRangeOffset({ before: 3, after: 8 });
+  };
+
+  const updateLayout = (partial: Partial<TimelineLayoutConfig>) => {
+    setLayout((prev) => {
+      const next: TimelineLayoutConfig = { ...prev, ...partial };
+      saveTimelineLayout(scope, next);
+      return next;
+    });
   };
 
   const commitScheduleChange = async (
@@ -448,6 +776,10 @@ export function AgileTimelineView({ workspaceId, projectId }: ProjectViewProps) 
   ) => {
     try {
       await updateTask(task.id, { startDate, dueDate });
+      patchTaskInBundleCache(queryClient, workspaceId, task.projectId, task.id, {
+        startDate,
+        dueDate,
+      });
       if (isUnscheduledZeroPlan) {
         const initialPlan = computeInitialPlanDaysForUnscheduledDrop({
           startDate,
@@ -464,7 +796,10 @@ export function AgileTimelineView({ workspaceId, projectId }: ProjectViewProps) 
             await mutations.putEffort.mutateAsync({
               taskId: task.id,
               planDays: initialPlan,
-              expectedUpdatedAt: existingDoc?.updatedAt ?? null,
+              expectedUpdatedAt: getEffectivePlanUpdatedAt(existingDoc),
+              projectId: task.projectId,
+              allTasks: tasksByProjectId[task.projectId] ?? allTasks,
+              finalStatusSlugs: finalStatusSlugsByProjectId[task.projectId] ?? new Set<string>(),
             });
           } catch (err) {
             toast.error(
@@ -679,27 +1014,140 @@ export function AgileTimelineView({ workspaceId, projectId }: ProjectViewProps) 
     window.addEventListener("pointercancel", onCancel);
   };
 
-  const renderLeafRow = (task: PluginTask, indented: boolean) => {
+  const COL_HEADER_LABELS: Record<TimelineColumnKey, { label: string; width: string; align: string }> = {
+    status: { label: "Status", width: "agile:w-[68px]", align: "agile:text-left" },
+    assignee: { label: "PIC", width: "agile:w-6", align: "agile:text-center" },
+    labels: { label: "Tag", width: "agile:w-[76px]", align: "agile:text-left" },
+    log_est: { label: "Log / Est", width: "agile:w-[62px]", align: "agile:text-right" },
+    remaining: { label: "Rem", width: "agile:w-[44px]", align: "agile:text-right" },
+    dates: { label: "Dates", width: "agile:w-[76px]", align: "agile:text-right" },
+  };
+
+  const renderMetaHeaders = () => (
+    <div className="agile:flex agile:shrink-0 agile:items-center agile:gap-1.5">
+      {activeCols.map((col) => {
+        const meta = COL_HEADER_LABELS[col];
+        return (
+          <span
+            key={col}
+            className={`${meta.width} ${meta.align} agile:truncate agile:font-mono agile:text-[10px] agile:font-medium agile:text-muted-foreground`}
+          >
+            {meta.label}
+          </span>
+        );
+      })}
+    </div>
+  );
+
+  const renderMetaColumns = (task: PluginTask, planDays: number, actualDays: number) => {
+    const isDone = isTaskDone(task);
+    const remainingDays = isDone ? 0 : roundCentiDays(Math.max(0, planDays - actualDays));
+    const norm = normalizeTaskDates(task);
+    const taskLabels = labelsByTaskId.get(task.id) ?? [];
+    const statusLabel =
+      statusNameByProjectAndSlug.get(`${task.projectId}:${task.status}`) ?? task.status;
+
+    return (
+      <div className="agile:flex agile:shrink-0 agile:items-center agile:gap-1.5">
+        {activeCols.map((col: TimelineColumnKey) => {
+          if (col === "status") {
+            return (
+              <span
+                key={col}
+                data-col="status"
+                className="agile:w-[68px] agile:truncate agile:rounded agile:border agile:border-border/70 agile:px-1 agile:text-[10px] agile:text-muted-foreground"
+              >
+                {statusLabel}
+              </span>
+            );
+          }
+          if (col === "assignee") {
+            return (
+              <AssigneePopover
+                key={col}
+                assigneeId={task.assigneeId}
+                assigneeName={task.assigneeName}
+                members={members}
+                taskTitle={task.title}
+                canAssign={canUpdateTasks}
+                onAssign={(nextId) => void handleAssignTask(task, nextId)}
+              />
+            );
+          }
+          if (col === "labels") {
+            return (
+              <span
+                key={col}
+                data-col="labels"
+                title={taskLabels.join(", ")}
+                className="agile:w-[76px] agile:truncate agile:rounded agile:bg-muted/50 agile:px-1 agile:text-[10px] agile:text-muted-foreground"
+              >
+                {taskLabels[0] ?? "—"}
+              </span>
+            );
+          }
+          if (col === "log_est") {
+            return (
+              <span
+                key={col}
+                data-col="log_est"
+                title={`Logged ${actualDays.toFixed(1)}d / Plan ${planDays.toFixed(1)}d`}
+                className="agile:w-[62px] agile:text-right agile:font-mono agile:text-[10px] agile:tabular-nums agile:text-muted-foreground"
+              >
+                {actualDays.toFixed(1)}/{planDays.toFixed(1)}d
+              </span>
+            );
+          }
+          if (col === "remaining") {
+            return (
+              <span
+                key={col}
+                data-col="remaining"
+                title={`Remaining ${remainingDays.toFixed(1)}d`}
+                className="agile:w-[44px] agile:text-right agile:font-mono agile:text-[10px] agile:tabular-nums agile:text-muted-foreground"
+              >
+                {remainingDays.toFixed(1)}d
+              </span>
+            );
+          }
+          return (
+            <span
+              key={col}
+              data-col="dates"
+              title={norm ? `${norm.startDate} → ${norm.dueDate}` : "Unscheduled"}
+              className="agile:w-[76px] agile:text-right agile:font-mono agile:text-[10px] agile:tabular-nums agile:text-muted-foreground"
+            >
+              {norm ? `${norm.startDate.slice(5)}–${norm.dueDate.slice(5)}` : "Unset"}
+            </span>
+          );
+        })}
+      </div>
+    );
+  };
+
+  const renderLeafRow = (task: PluginTask, indentLevel: number) => {
     const norm = normalizeTaskDates(task);
     const bounds = norm ? computeSpanBounds(norm.startDate, norm.dueDate, buckets) : null;
     const doc = effortByTaskId[task.id];
-    const nodeRollup = rollups.nodeByTaskId.get(task.id)?.rollup;
+    const normalizedWorklogs = normalizeTaskWorklogs(doc);
+    const nodeRollup = getNodeRollup(task);
     const planDays = doc?.planDays ?? 0;
     const actualDays = nodeRollup?.actualDays ?? 0;
-    const isDone = finalStatusSlugs.has(task.status);
+    const isDone = isTaskDone(task);
     const hasBlocker = Boolean(nodeRollup?.hasActiveBlocker);
+    const projectSlug = projectSlugById[task.projectId];
 
     let barStyleClass =
-      "agile:border-border agile:bg-card/95 agile:text-foreground hover:agile:border-foreground/40";
+      "agile:border-border agile:bg-card/95 agile:text-foreground agile:hover:border-foreground/40";
     if (isDone) {
       barStyleClass =
-        "agile:border-emerald-500/40 agile:bg-emerald-500/15 agile:text-emerald-700 dark:agile:text-emerald-300";
+        "agile:border-success/40 agile:bg-success/15 agile:text-success-foreground";
     } else if (hasBlocker) {
       barStyleClass =
-        "agile:border-amber-500/50 agile:bg-amber-500/15 agile:text-amber-700 dark:agile:text-amber-300";
+        "agile:border-warning/50 agile:bg-warning/15 agile:text-warning-foreground";
     } else if (!task.assigneeId) {
       barStyleClass =
-        "agile:border-rose-500/40 agile:bg-rose-500/10 agile:text-rose-700 dark:agile:text-rose-300";
+        "agile:border-destructive/40 agile:bg-destructive/10 agile:text-destructive-foreground";
     }
 
     const barLabel =
@@ -707,16 +1155,20 @@ export function AgileTimelineView({ workspaceId, projectId }: ProjectViewProps) 
         ? `${getInitials(task.assigneeName)} · ${actualDays.toFixed(1)}/${planDays.toFixed(1)}d`
         : `${getInitials(task.assigneeName)} · ${planDays.toFixed(1)}d`;
 
+    const padLeftPx = 12 + indentLevel * 18;
+
     return (
       <div
         key={task.id}
-        className="agile:grid agile:min-h-[44px] agile:grid-cols-[280px_1fr] agile:border-b agile:border-border/60 agile:text-xs"
+        style={{ gridTemplateColumns: `${leftWidthPx}px ${trackWidthPx}px` }}
+        className={`agile:grid agile:border-b agile:border-border/60 agile:text-xs ${
+          scale === "day" ? "agile:min-h-[54px]" : "agile:min-h-[48px]"
+        }`}
       >
-        {/* Left Label Cell */}
+        {/* Sticky Left Label & Metadata Cell */}
         <div
-          className={`agile:flex agile:items-center agile:justify-between agile:gap-2 agile:px-3 agile:py-1.5 ${
-            indented ? "agile:pl-7" : ""
-          }`}
+          style={{ paddingLeft: `${padLeftPx}px` }}
+          className="agile:sticky agile:left-0 agile:z-20 agile:flex agile:items-center agile:justify-between agile:gap-2 agile:border-r agile:border-border agile:bg-card agile:py-1.5 agile:pr-3"
         >
           <div className="agile:flex agile:min-w-0 agile:items-center agile:gap-1.5">
             <span className="agile:shrink-0 agile:text-[10px] agile:text-muted-foreground">
@@ -724,35 +1176,179 @@ export function AgileTimelineView({ workspaceId, projectId }: ProjectViewProps) 
             </span>
             {task.number != null && (
               <span className="agile:shrink-0 agile:font-mono agile:text-[10px] agile:text-muted-foreground">
-                #{task.number}
+                {scope === "workspace" && projectSlug
+                  ? `${projectSlug.toUpperCase()}-${task.number}`
+                  : `#${task.number}`}
               </span>
             )}
             <button
               type="button"
               title={task.title}
-              className="agile:cursor-pointer agile:truncate agile:text-left agile:font-medium hover:agile:underline"
+              className="agile:cursor-pointer agile:truncate agile:text-left agile:font-medium agile:hover:underline"
               onClick={() => openTask(task.id)}
             >
               {task.title}
             </button>
           </div>
-          <div className="agile:flex agile:shrink-0 agile:items-center agile:gap-1.5">
-            <span className="agile:inline-flex agile:h-5 agile:w-5 agile:items-center agile:justify-center agile:rounded-full agile:border agile:border-border agile:bg-muted/40 agile:font-mono agile:text-[9px]">
-              {getInitials(task.assigneeName)}
-            </span>
-            <span className="agile:font-mono agile:text-[10px] agile:tabular-nums agile:text-muted-foreground">
-              {actualDays > 0 ? `${actualDays.toFixed(1)}/` : ""}
-              {planDays.toFixed(1)}d
-            </span>
-          </div>
+          {renderMetaColumns(task, planDays, actualDays)}
         </div>
 
-        {/* Right Timeline Track */}
-        <div className="agile:relative" data-timeline-track="true">
-          {/* Background interactive day cells */}
+        {/* Right Timeline Track (isolated stacking context so draggable bars never paint above frozen left columns) */}
+        <div className="agile:relative agile:z-0 agile:overflow-hidden" data-timeline-track="true">
+          {/* Day Zoom: unified full-height Gantt bar (interactive top strip + clickable daily worklog slots inside) */}
+          {scale === "day" && bounds && (
+            <>
+              <div
+                data-testid={`day-span-backdrop-${task.id}`}
+                className="agile:pointer-events-none agile:absolute agile:inset-y-[3px] agile:z-0 agile:px-0.5"
+                style={{
+                  left: `${(bounds.firstIdx / buckets.length) * 100}%`,
+                  width: `${((bounds.lastIdx - bounds.firstIdx + 1) / buckets.length) * 100}%`,
+                }}
+              >
+                <div
+                  className={`agile:relative agile:h-full agile:w-full agile:overflow-hidden agile:rounded-md agile:border ${
+                    isDone
+                      ? "agile:border-success/35 agile:bg-success/8"
+                      : hasBlocker
+                        ? "agile:border-warning/40 agile:bg-warning/8"
+                        : !task.assigneeId
+                          ? "agile:border-destructive/35 agile:bg-destructive/8"
+                          : "agile:border-border agile:bg-muted/20"
+                  }`}
+                >
+                  {planDays > 0 && (
+                    <div
+                      aria-hidden="true"
+                      className={`agile:absolute agile:inset-x-0 agile:bottom-0 agile:h-[2px] ${
+                        isDone
+                          ? "agile:bg-success/70"
+                          : hasBlocker
+                            ? "agile:bg-warning/70"
+                            : "agile:bg-foreground/25"
+                      }`}
+                      style={{
+                        width: `${Math.min(100, Math.round((actualDays / planDays) * 100))}%`,
+                      }}
+                    />
+                  )}
+                </div>
+              </div>
+              <div
+                data-testid={`day-schedule-bar-${task.id}`}
+                className="agile:pointer-events-none agile:absolute agile:inset-x-0 agile:top-[3px] agile:z-20 agile:flex agile:items-center agile:px-0.5"
+                style={{
+                  left: `${(bounds.firstIdx / buckets.length) * 100}%`,
+                  width: `${((bounds.lastIdx - bounds.firstIdx + 1) / buckets.length) * 100}%`,
+                }}
+              >
+                <div
+                  draggable={canUpdateTasks && !resizeState}
+                  title={`${task.title} · ${actualDays.toFixed(1)}/${planDays.toFixed(1)}d · ${norm?.startDate ?? ""} → ${norm?.dueDate ?? ""} (Drag to reschedule, click to open)`}
+                  onDragStart={(e) => {
+                    if (resizingRef.current) {
+                      e.preventDefault();
+                      return;
+                    }
+                    e.dataTransfer.effectAllowed = "move";
+                    e.dataTransfer.setData("text/plain", task.id);
+                    hideNativeDragImage(e.dataTransfer);
+                    setDragTaskId(task.id);
+                    setDragFromUnscheduled(false);
+                  }}
+                  onDragEnd={() => {
+                    setDragTaskId(null);
+                    setDragFromUnscheduled(false);
+                    setDragOverTarget(null);
+                    dragEndedAtRef.current = Date.now();
+                  }}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    if (Date.now() - dragEndedAtRef.current < 300) return;
+                    openTask(task.id);
+                  }}
+                  className={`agile:pointer-events-auto agile:flex agile:h-[22px] agile:w-full agile:cursor-grab agile:items-center agile:justify-between agile:rounded-t-[5px] agile:border agile:px-0.5 agile:font-mono agile:text-[10px] agile:leading-none agile:tabular-nums agile:active:cursor-grabbing ${barStyleClass} ${
+                    dragTaskId === task.id || resizeState?.task.id === task.id
+                      ? "agile:opacity-40"
+                      : "agile:opacity-100"
+                  }`}
+                >
+                  {canUpdateTasks ? (
+                    <button
+                      type="button"
+                      draggable={false}
+                      aria-label={`Resize start ${task.title}`}
+                      onMouseDown={(e) => e.stopPropagation()}
+                      onPointerDown={(e) =>
+                        norm && startEdgeResize(e, task, "start", norm.startDate, norm.dueDate)
+                      }
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        if (resizeMovedRef.current) {
+                          resizeMovedRef.current = false;
+                          return;
+                        }
+                        if (norm) {
+                          void applyCandidateSchedule(
+                            task,
+                            "resize-start",
+                            addDaysUtc(norm.startDate, -1),
+                            norm.dueDate,
+                            false,
+                          );
+                        }
+                      }}
+                      className="agile:flex agile:h-full agile:w-4 agile:cursor-ew-resize agile:items-center agile:justify-center agile:rounded-tl-[4px] agile:transition-colors agile:hover:bg-foreground/15"
+                    >
+                      ‹
+                    </button>
+                  ) : (
+                    <span />
+                  )}
+                  <span className="agile:truncate agile:px-1 agile:font-medium">
+                    {actualDays.toFixed(1)}/{planDays.toFixed(1)}d
+                  </span>
+                  {canUpdateTasks ? (
+                    <button
+                      type="button"
+                      draggable={false}
+                      aria-label={`Resize end ${task.title}`}
+                      onMouseDown={(e) => e.stopPropagation()}
+                      onPointerDown={(e) =>
+                        norm && startEdgeResize(e, task, "end", norm.startDate, norm.dueDate)
+                      }
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        if (resizeMovedRef.current) {
+                          resizeMovedRef.current = false;
+                          return;
+                        }
+                        if (norm) {
+                          void applyCandidateSchedule(
+                            task,
+                            "resize-end",
+                            norm.startDate,
+                            addDaysUtc(norm.dueDate, 1),
+                            false,
+                          );
+                        }
+                      }}
+                      className="agile:flex agile:h-full agile:w-4 agile:cursor-ew-resize agile:items-center agile:justify-center agile:rounded-tr-[4px] agile:transition-colors agile:hover:bg-foreground/15"
+                    >
+                      ›
+                    </button>
+                  ) : (
+                    <span />
+                  )}
+                </div>
+              </div>
+            </>
+          )}
+
+          {/* Interactive Day / Bucket Cells */}
           <div
             style={{ gridTemplateColumns: `repeat(${buckets.length}, minmax(0, 1fr))` }}
-            className="agile:grid agile:h-full"
+            className="agile:relative agile:z-10 agile:grid agile:h-full"
           >
             {buckets.map((b) => {
               const { approvedFull, approvedHalf, waitingLeave } = getCellLeaveState(
@@ -772,11 +1368,26 @@ export function AgileTimelineView({ workspaceId, projectId }: ProjectViewProps) 
                 ghostSpan !== null &&
                 ghostSpan.startDate <= b.endDate &&
                 ghostSpan.endDate >= b.startDate;
+
+              // Day-zoom worklog summary for this cell
+              const dayEntries = scale === "day" ? normalizedWorklogs[b.startDate] : undefined;
+              const dayValues = dayEntries ? Object.values(dayEntries) : [];
+              const daySum = roundCentiDays(
+                dayValues.reduce((acc, entry) => acc + entry.actualDays, 0),
+              );
+              const contributorCount = dayValues.filter(
+                (entry) => entry.actualDays > 0 || entry.note.trim().length > 0 || entry.isBlocker,
+              ).length;
+              const hasNoteOrBlocker = dayValues.some(
+                (entry) => entry.note.trim().length > 0 || entry.isBlocker,
+              );
+              const cellHasBlocker = dayValues.some((entry) => entry.isBlocker);
+
               return (
                 <button
                   key={b.key}
                   type="button"
-                  disabled={!canUpdateTasks}
+                  disabled={!canUpdateTasks && scale !== "day"}
                   aria-label={`${task.title} · ${b.startDate}`}
                   onDragOver={(e) => {
                     if (!canUpdateTasks || !canDropHere) return;
@@ -829,6 +1440,19 @@ export function AgileTimelineView({ workspaceId, projectId }: ProjectViewProps) 
                     }
                   }}
                   onClick={() => {
+                    if (scale === "day") {
+                      if (approvedFull && daySum === 0 && !hasNoteOrBlocker && canUpdateTasks) {
+                        setTimeoffModal({ open: true, record: approvedFull });
+                        return;
+                      }
+                      setDailyModal({
+                        task,
+                        date: b.startDate,
+                        compactMode: true,
+                        readOnly: !canUpdateTasks,
+                      });
+                      return;
+                    }
                     if (!canUpdateTasks) return;
                     if (approvedFull) {
                       setTimeoffModal({ open: true, record: approvedFull });
@@ -837,31 +1461,77 @@ export function AgileTimelineView({ workspaceId, projectId }: ProjectViewProps) 
                     } else if (waitingLeave && !isOverlapping) {
                       setTimeoffModal({ open: true, record: waitingLeave });
                     } else {
-                      setDailyModal({ task, date: b.startDate });
+                      setDailyModal({
+                        task,
+                        date: b.startDate,
+                        compactMode: false,
+                        readOnly: false,
+                      });
                     }
                   }}
-                  className={`agile-hover-cell agile:group/cell agile:flex agile:min-h-[44px] agile:w-full agile:cursor-pointer agile:items-center agile:justify-center agile:border-l agile:border-border/60 agile:px-0.5 agile:transition-colors disabled:agile:cursor-default ${
-                    b.isTodayBucket ? "agile:bg-blue-500/5" : ""
+                  className={`agile-hover-cell agile:group/cell agile:relative agile:flex agile:min-h-[44px] agile:min-w-[44px] agile:w-full agile:cursor-pointer agile:items-center agile:justify-center agile:border-l agile:border-border/60 agile:px-0.5 agile:font-mono agile:text-[11px] agile:tabular-nums agile:transition-colors agile:disabled:cursor-default ${
+                    scale === "day" && bounds ? "agile:min-h-[54px] agile:pt-[22px]" : "agile:min-h-[48px]"
+                  } ${
+                    b.isTodayBucket ? "agile:bg-info/6" : ""
                   } ${
                     isInGhostSpan
-                      ? "agile:bg-blue-500/15 agile:ring-1 agile:ring-inset agile:ring-blue-500/50"
+                      ? "agile:bg-info/15 agile:ring-1 agile:ring-inset agile:ring-info/50"
                       : ""
                   } ${approvedFull ? "agile-hatch-leave" : ""}`}
                 >
-                  {!isOverlapping && approvedFull ? (
-                    <span className="agile:font-mono agile:text-[9px] agile:text-muted-foreground">
+                  {scale === "day" ? (
+                    <>
+                    {daySum > 0 ? (
+                        <span
+                          title={`${formatNumericDay(daySum)}d logged${contributorCount > 1 ? ` by ${contributorCount} contributors` : ""} on ${b.startDate}. Click to edit.`}
+                          className="agile:font-medium agile:text-foreground"
+                        >
+                          {contributorCount > 1
+                            ? `${formatNumericDay(daySum)}d (${contributorCount})`
+                            : `${formatNumericDay(daySum)}d`}
+                        </span>
+                      ) : approvedFull ? (
+                        <span className="agile:text-[10px] agile:text-muted-foreground">
+                          {t("timeoff.leaveBadge")}
+                        </span>
+                      ) : approvedHalf ? (
+                        <span className="agile:text-[10px] agile:text-muted-foreground">
+                          {t("timeoff.halfBadge")}
+                        </span>
+                      ) : waitingLeave ? (
+                        <span className="agile:rounded agile:border agile:border-dashed agile:border-warning/60 agile:px-1 agile:text-[10px] agile:text-warning-foreground">
+                          {t("timeoff.waitBadge")}
+                        </span>
+                      ) : canUpdateTasks && !dragTaskId ? (
+                        <span className="agile:pointer-events-none agile:text-xs agile:text-muted-foreground agile:opacity-0 agile:transition-opacity agile:group-hover/cell:opacity-70">
+                          +
+                        </span>
+                      ) : null}
+                      {hasNoteOrBlocker && (
+                        <span
+                          aria-hidden="true"
+                          className={`agile:absolute agile:right-1.5 agile:h-1.5 agile:w-1.5 agile:rounded-full ${
+                            isOverlapping ? "agile:top-[28px]" : "agile:top-1.5"
+                          } ${
+                            cellHasBlocker ? "agile:bg-warning" : "agile:bg-foreground/70"
+                          }`}
+                        />
+                      )}
+                    </>
+                  ) : !isOverlapping && approvedFull ? (
+                    <span className="agile:font-mono agile:text-[10px] agile:text-muted-foreground">
                       {t("timeoff.leaveBadge")}
                     </span>
                   ) : !isOverlapping && approvedHalf ? (
-                    <span className="agile:font-mono agile:text-[9px] agile:text-muted-foreground">
+                    <span className="agile:font-mono agile:text-[10px] agile:text-muted-foreground">
                       {t("timeoff.halfBadge")}
                     </span>
                   ) : !isOverlapping && waitingLeave ? (
-                    <span className="agile:rounded agile:border agile:border-dashed agile:border-amber-500/60 agile:px-1 agile:font-mono agile:text-[9px] agile:text-amber-500">
+                    <span className="agile:rounded agile:border agile:border-dashed agile:border-warning/60 agile:px-1 agile:font-mono agile:text-[10px] agile:text-warning-foreground">
                       {t("timeoff.waitBadge")}
                     </span>
                   ) : !isOverlapping && canUpdateTasks && !dragTaskId ? (
-                    <span className="agile:pointer-events-none agile:font-mono agile:text-xs agile:text-muted-foreground agile:opacity-0 agile:transition-opacity group-hover/cell:agile:opacity-70">
+                    <span className="agile:pointer-events-none agile:font-mono agile:text-xs agile:text-muted-foreground agile:opacity-0 agile:transition-opacity agile:group-hover/cell:opacity-70">
                       +
                     </span>
                   ) : null}
@@ -870,13 +1540,21 @@ export function AgileTimelineView({ workspaceId, projectId }: ProjectViewProps) 
             })}
           </div>
 
-          {/* Continuous Horizontal Gantt Bar Overlay */}
-          {bounds && (
+          {/* Week/Month Zoom: Full-Height Interactive Horizontal Gantt Bar Overlay */}
+          {scale !== "day" && bounds && (() => {
+            const spanCols = bounds.lastIdx - bounds.firstIdx + 1;
+            const isNarrowBar = spanCols === 1;
+            const compactBarLabel =
+              actualDays > 0
+                ? `${actualDays.toFixed(1)}/${planDays.toFixed(1)}d`
+                : `${planDays.toFixed(1)}d`;
+            return (
             <div
-              className="agile:pointer-events-none agile:absolute agile:inset-y-0 agile:flex agile:items-center agile:px-1"
+              data-testid={`gantt-bar-${task.id}`}
+              className="agile:pointer-events-none agile:absolute agile:inset-y-0 agile:z-20 agile:flex agile:items-stretch agile:px-0.5 agile:py-[3px]"
               style={{
                 left: `${(bounds.firstIdx / buckets.length) * 100}%`,
-                width: `${((bounds.lastIdx - bounds.firstIdx + 1) / buckets.length) * 100}%`,
+                width: `${(spanCols / buckets.length) * 100}%`,
               }}
             >
               <div
@@ -903,12 +1581,27 @@ export function AgileTimelineView({ workspaceId, projectId }: ProjectViewProps) 
                   if (Date.now() - dragEndedAtRef.current < 300) return;
                   openTask(task.id);
                 }}
-                className={`agile-press agile-hover-bar agile:flex agile:h-7 agile:w-full agile:cursor-grab agile:items-center agile:justify-between agile:gap-1 agile:rounded agile:border agile:px-1 agile:font-mono agile:text-[10px] agile:tabular-nums active:agile:cursor-grabbing ${
+                className={`agile-press agile-hover-bar agile:group/bar agile:relative agile:flex agile:h-full agile:min-h-[40px] agile:w-full agile:cursor-grab agile:items-center agile:justify-between agile:gap-0.5 agile:overflow-hidden agile:rounded-md agile:border agile:px-0.5 agile:font-mono agile:text-[10px] agile:tabular-nums agile:active:cursor-grabbing agile:sm:text-[11px] ${
                   dragTaskId === task.id || resizeState?.task.id === task.id
                     ? "agile:pointer-events-none agile:opacity-35"
                     : "agile:pointer-events-auto"
                 } ${barStyleClass}`}
               >
+                {planDays > 0 && (
+                  <div
+                    aria-hidden="true"
+                    className={`agile:pointer-events-none agile:absolute agile:inset-x-0 agile:bottom-0 agile:h-[2.5px] ${
+                      isDone
+                        ? "agile:bg-success/80"
+                        : hasBlocker
+                          ? "agile:bg-warning/80"
+                          : "agile:bg-foreground/30"
+                    }`}
+                    style={{
+                      width: `${Math.min(100, Math.round((actualDays / planDays) * 100))}%`,
+                    }}
+                  />
+                )}
                 {canUpdateTasks ? (
                   <button
                     type="button"
@@ -934,18 +1627,47 @@ export function AgileTimelineView({ workspaceId, projectId }: ProjectViewProps) 
                         );
                       }
                     }}
-                    className="agile:flex agile:h-full agile:min-w-[18px] agile:cursor-ew-resize agile:items-center agile:justify-center agile:rounded-sm agile:text-muted-foreground agile:transition-colors hover:agile:bg-foreground/10 hover:agile:text-foreground"
+                    className={`agile:flex agile:h-full agile:shrink-0 agile:cursor-ew-resize agile:items-center agile:justify-center agile:rounded-sm agile:text-muted-foreground agile:transition-colors agile:hover:bg-foreground/10 agile:hover:text-foreground ${
+                      isNarrowBar ? "agile:w-3" : "agile:w-5"
+                    }`}
                   >
                     ‹
                   </button>
                 ) : (
                   <span />
                 )}
-                <span title={barLabel} className="agile:truncate">
-                  {barLabel}
+                <span
+                  title={`${task.title} · Logged ${actualDays.toFixed(1)}d / Plan ${planDays.toFixed(1)}d (${norm?.startDate ?? ""} → ${norm?.dueDate ?? ""}) · Drag to reschedule, click to open`}
+                  className="agile:min-w-0 agile:truncate agile:px-0.5 agile:font-medium"
+                >
+                  {isNarrowBar ? compactBarLabel : barLabel}
                 </span>
-                <div className="agile:flex agile:shrink-0 agile:items-center agile:gap-1">
-                  {hasBlocker && (
+                <div className="agile:flex agile:shrink-0 agile:items-center agile:gap-0.5">
+                  {canUpdateTasks && !isNarrowBar && (
+                    <button
+                      type="button"
+                      draggable={false}
+                      title={`Log work for ${task.title}`}
+                      aria-label={`Log work ${task.title}`}
+                      onMouseDown={(e) => e.stopPropagation()}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setDailyModal({
+                          task,
+                          date:
+                            norm && localToday >= norm.startDate && localToday <= norm.dueDate
+                              ? localToday
+                              : norm?.startDate ?? localToday,
+                          compactMode: false,
+                          readOnly: false,
+                        });
+                      }}
+                      className="agile:h-5 agile:cursor-pointer agile:rounded-sm agile:border agile:border-border/70 agile:bg-background/85 agile:px-1.5 agile:text-[10px] agile:font-medium agile:text-muted-foreground agile:hover:border-foreground/50 agile:hover:text-foreground"
+                    >
+                      + Log
+                    </button>
+                  )}
+                  {hasBlocker && !isNarrowBar && (
                     <Badge variant="destructive" size="sm">
                       ! {t("common.blocker")}
                     </Badge>
@@ -975,7 +1697,9 @@ export function AgileTimelineView({ workspaceId, projectId }: ProjectViewProps) 
                           );
                         }
                       }}
-                      className="agile:flex agile:h-full agile:min-w-[18px] agile:cursor-ew-resize agile:items-center agile:justify-center agile:rounded-sm agile:text-muted-foreground agile:transition-colors hover:agile:bg-foreground/10 hover:agile:text-foreground"
+                      className={`agile:flex agile:h-full agile:shrink-0 agile:cursor-ew-resize agile:items-center agile:justify-center agile:rounded-sm agile:text-muted-foreground agile:transition-colors agile:hover:bg-foreground/10 agile:hover:text-foreground ${
+                        isNarrowBar ? "agile:w-3" : "agile:w-5"
+                      }`}
                     >
                       ›
                     </button>
@@ -983,9 +1707,10 @@ export function AgileTimelineView({ workspaceId, projectId }: ProjectViewProps) 
                 </div>
               </div>
             </div>
-          )}
+            );
+          })()}
 
-          {/* Drag or Resize Ghost Preview Bar matching exact span & shape */}
+          {/* Drag or Resize Ghost Preview Bar */}
           {activePreviewTask &&
             activePreviewRowId === task.id &&
             ghostSpan &&
@@ -1001,13 +1726,13 @@ export function AgileTimelineView({ workspaceId, projectId }: ProjectViewProps) 
               const ghostPlan = ghostDoc?.planDays ?? 0;
               return (
                 <div
-                  className="agile:pointer-events-none agile:absolute agile:inset-y-0 agile:flex agile:items-center agile:px-1"
+                  className="agile:pointer-events-none agile:absolute agile:inset-y-0 agile:z-30 agile:flex agile:items-stretch agile:px-0.5 agile:py-[3px]"
                   style={{
                     left: `${(ghostBounds.firstIdx / buckets.length) * 100}%`,
                     width: `${((ghostBounds.lastIdx - ghostBounds.firstIdx + 1) / buckets.length) * 100}%`,
                   }}
                 >
-                  <div className="agile:flex agile:h-7 agile:w-full agile:items-center agile:justify-between agile:rounded agile:border agile:border-dashed agile:border-blue-500/80 agile:bg-blue-500/20 agile:px-2 agile:font-mono agile:text-[10px] agile:tabular-nums agile:text-blue-400">
+                  <div className="agile:flex agile:h-full agile:min-h-[38px] agile:w-full agile:items-center agile:justify-between agile:rounded-md agile:border agile:border-dashed agile:border-info/70 agile:bg-info/15 agile:px-2 agile:font-mono agile:text-[11px] agile:tabular-nums agile:text-info-foreground">
                     <span className="agile:truncate">
                       {getInitials(activePreviewTask.assigneeName)} · {ghostPlan.toFixed(1)}d
                     </span>
@@ -1023,111 +1748,217 @@ export function AgileTimelineView({ workspaceId, projectId }: ProjectViewProps) 
     );
   };
 
-  // Group rows by Story or Assignee
-  const renderGroupedRows = () => {
-    if (groupMode === "story") {
-      const parentIds = new Set(visibleParentStories.map((s) => s.story.id));
-      const childIds = new Set(
-        visibleParentStories.flatMap((s) => s.children.map((c) => c.story.id)),
-      );
-      const unparented = visibleScheduledTasks.filter(
-        (item) => !parentIds.has(item.id) && !childIds.has(item.id),
-      );
+  const renderStoryGroup = (
+    storyNode: (typeof visibleParentStories)[number],
+    indentLevel: number,
+    nextLevelIdx: number,
+    childPool: PluginTask[],
+  ) => {
+    const { story, rollup, children } = storyNode;
+    const key = `story:${story.id}:${indentLevel}`;
+    const collapsed = Boolean(collapsedGroups[key]);
+    const minStart = rollup.spanStartDate;
+    const maxDue = rollup.spanDueDate;
+    const bounds = minStart && maxDue ? computeSpanBounds(minStart, maxDue, buckets) : null;
+    const padLeftPx = 12 + indentLevel * 18;
 
+    return (
+      <div key={key}>
+        <div
+          style={{ gridTemplateColumns: `${leftWidthPx}px ${trackWidthPx}px` }}
+          className="agile:grid agile:min-h-[44px] agile:border-b agile:border-border/70 agile:bg-muted/15 agile:text-xs"
+        >
+          <div
+            style={{ paddingLeft: `${padLeftPx}px` }}
+            className="agile:sticky agile:left-0 agile:z-20 agile:flex agile:items-center agile:justify-between agile:gap-2 agile:border-r agile:border-border agile:bg-card agile:py-1.5 agile:pr-3"
+          >
+            <div className="agile:flex agile:min-w-0 agile:items-center agile:gap-1.5">
+              <button
+                type="button"
+                aria-label={collapsed ? "Expand" : "Collapse"}
+                aria-expanded={!collapsed}
+                title={collapsed ? "Expand subtasks" : "Collapse subtasks"}
+                onClick={() => toggleGroup(key)}
+                className="agile:inline-flex agile:h-6 agile:w-6 agile:shrink-0 agile:cursor-pointer agile:items-center agile:justify-center agile:rounded agile:text-muted-foreground agile:transition-colors agile:hover:bg-muted/70 agile:hover:text-foreground agile:focus-visible:outline-none agile:focus-visible:ring-1 agile:focus-visible:ring-ring"
+              >
+                {collapsed ? "▸" : "▾"}
+              </button>
+              <button
+                type="button"
+                title={story.title}
+                className="agile:cursor-pointer agile:truncate agile:text-left agile:font-medium agile:hover:underline"
+                onClick={() => openTask(story.id)}
+              >
+                {story.title}
+              </button>
+              <span className="agile:shrink-0 agile:text-[10px] agile:text-muted-foreground">
+                ({childPool.length || children.length})
+              </span>
+            </div>
+            <span className="agile:shrink-0 agile:font-mono agile:text-[10px] agile:tabular-nums agile:text-muted-foreground">
+              {rollup.actualDays.toFixed(1)}/{rollup.planDays.toFixed(1)}d
+            </span>
+          </div>
+
+          <div className="agile:relative agile:z-0 agile:overflow-hidden">
+            <div
+              style={{ gridTemplateColumns: `repeat(${buckets.length}, minmax(0, 1fr))` }}
+              className="agile:grid agile:h-full"
+            >
+              {buckets.map((b) => (
+                <div
+                  key={b.key}
+                  className={`agile:min-h-[44px] agile:border-l agile:border-border/60 ${
+                    b.isTodayBucket ? "agile:bg-info/6" : ""
+                  }`}
+                />
+              ))}
+            </div>
+            {bounds && minStart && maxDue && (
+              <div
+                className="agile:pointer-events-none agile:absolute agile:inset-y-0 agile:flex agile:items-stretch agile:px-0.5 agile:py-[4px]"
+                style={{
+                  left: `${(bounds.firstIdx / buckets.length) * 100}%`,
+                  width: `${((bounds.lastIdx - bounds.firstIdx + 1) / buckets.length) * 100}%`,
+                }}
+              >
+                <div className="agile:relative agile:flex agile:h-full agile:min-h-[34px] agile:w-full agile:items-center agile:justify-between agile:overflow-hidden agile:rounded-md agile:border agile:border-border agile:bg-muted/35 agile:px-2.5 agile:font-mono agile:text-[11px] agile:text-muted-foreground">
+                  <div
+                    aria-hidden="true"
+                    className="agile:pointer-events-none agile:absolute agile:inset-x-0 agile:bottom-0 agile:h-[2.5px] agile:bg-foreground/30"
+                    style={{
+                      width: `${
+                        rollup.totalCount > 0
+                          ? Math.round((rollup.completedCount / rollup.totalCount) * 100)
+                          : 0
+                      }%`,
+                    }}
+                  />
+                  <span className="agile:truncate">
+                    Roll-up {minStart.slice(5)} – {maxDue.slice(5)}
+                  </span>
+                  <span className="agile:shrink-0 agile:tabular-nums">
+                    {rollup.completedCount}/{rollup.totalCount}
+                  </span>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+
+        {!collapsed && renderGroupLevel(nextLevelIdx, childPool, indentLevel + 1, `${key}/`)}
+      </div>
+    );
+  };
+
+  // Dynamic recursive group renderer driven directly by layout.groupBy (ordered multi-select checklist)
+  const renderGroupLevel = (
+    levelIdx: number,
+    pool: PluginTask[],
+    indentLevel: number,
+    keyPrefix: string,
+  ): React.ReactNode => {
+    const level = layout.groupBy[levelIdx];
+    if (!level) {
+      return pool
+        .filter((task) => !isParentRollupTask(task))
+        .map((task) => renderLeafRow(task, indentLevel));
+    }
+
+    if (level === "project") {
+      return projects.map((proj) => {
+        const projTasks = pool.filter((item) => item.projectId === proj.id);
+        if (projTasks.length === 0) return null;
+        const projKey = `${keyPrefix}proj:${proj.id}`;
+        const collapsed = Boolean(collapsedGroups[projKey]);
+        const leafOnly = projTasks.filter((item) => !isParentRollupTask(item));
+        const projPlan = roundCentiDays(
+          leafOnly.reduce((acc, item) => acc + (effortByTaskId[item.id]?.planDays ?? 0), 0),
+        );
+        const projActual = roundCentiDays(
+          leafOnly.reduce((acc, item) => acc + (getNodeRollup(item)?.actualDays ?? 0), 0),
+        );
+        const padLeftPx = 12 + indentLevel * 18;
+
+        return (
+          <div key={projKey}>
+            <div
+              style={{ gridTemplateColumns: `${leftWidthPx}px ${trackWidthPx}px` }}
+              className="agile:grid agile:min-h-[44px] agile:border-b agile:border-border/70 agile:bg-muted/25 agile:text-xs"
+            >
+              <div
+                style={{ paddingLeft: `${padLeftPx}px` }}
+                className="agile:sticky agile:left-0 agile:z-20 agile:flex agile:items-center agile:justify-between agile:gap-2 agile:border-r agile:border-border agile:bg-card agile:py-1.5 agile:pr-3"
+              >
+                <div className="agile:flex agile:min-w-0 agile:items-center agile:gap-1.5">
+                  <button
+                    type="button"
+                    aria-label={collapsed ? "Expand project" : "Collapse project"}
+                    aria-expanded={!collapsed}
+                    title={collapsed ? "Expand project" : "Collapse project"}
+                    onClick={() => toggleGroup(projKey)}
+                    className="agile:inline-flex agile:h-6 agile:w-6 agile:shrink-0 agile:cursor-pointer agile:items-center agile:justify-center agile:rounded agile:text-muted-foreground agile:transition-colors agile:hover:bg-muted/70 agile:hover:text-foreground agile:focus-visible:outline-none agile:focus-visible:ring-1 agile:focus-visible:ring-ring"
+                  >
+                    {collapsed ? "▸" : "▾"}
+                  </button>
+                  <Badge variant="outline" size="sm">
+                    {proj.slug.toUpperCase()}
+                  </Badge>
+                  <span className="agile:truncate agile:font-medium">{proj.name}</span>
+                </div>
+                <span className="agile:shrink-0 agile:font-mono agile:text-[10px] agile:tabular-nums agile:text-muted-foreground">
+                  {projActual.toFixed(1)}/{projPlan.toFixed(1)}d
+                </span>
+              </div>
+              <div
+                style={{ gridTemplateColumns: `repeat(${buckets.length}, minmax(0, 1fr))` }}
+                className="agile:relative agile:z-0 agile:grid agile:overflow-hidden"
+              >
+                {buckets.map((b) => (
+                  <div
+                    key={b.key}
+                    className={`agile:min-h-[44px] agile:border-l agile:border-border/60 ${
+                      b.isTodayBucket ? "agile:bg-info/6" : ""
+                    }`}
+                  />
+                ))}
+              </div>
+            </div>
+            {!collapsed && renderGroupLevel(levelIdx + 1, projTasks, indentLevel + 1, `${projKey}/`)}
+          </div>
+        );
+      });
+    }
+
+    if (level === "story") {
+      const poolIds = new Set(pool.map((item) => item.id));
+      const matchedStories = visibleParentStories.filter(
+        (sn) => poolIds.has(sn.story.id) || sn.children.some((c) => poolIds.has(c.story.id)),
+      );
+      const claimedIds = new Set<string>();
+      for (const sn of matchedStories) {
+        claimedIds.add(sn.story.id);
+        for (const c of sn.children) claimedIds.add(c.story.id);
+      }
+      const unparented = pool.filter((item) => !claimedIds.has(item.id));
       return (
         <>
-          {visibleParentStories.map((storyNode) => {
-            const { story, rollup, children } = storyNode;
-            const collapsed = Boolean(collapsedGroups[story.id]);
-            const scheduledChildren = children
+          {matchedStories.map((sn) => {
+            const childPool = sn.children
               .map((c) => c.story)
-              .filter((c) => visibleIds.has(c.id) && Boolean(normalizeTaskDates(c)));
-            const minStart = rollup.spanStartDate;
-            const maxDue = rollup.spanDueDate;
-            const bounds =
-              minStart && maxDue ? computeSpanBounds(minStart, maxDue, buckets) : null;
-
-            return (
-              <div key={story.id}>
-                {/* Parent Story Bracket Row */}
-                <div className="agile:grid agile:min-h-[44px] agile:grid-cols-[280px_1fr] agile:border-b agile:border-border/70 agile:bg-muted/15 agile:text-xs">
-                  <div className="agile:flex agile:items-center agile:justify-between agile:gap-2 agile:px-3 agile:py-1.5">
-                    <div className="agile:flex agile:min-w-0 agile:items-center agile:gap-1.5">
-                      <button
-                        type="button"
-                        aria-label={collapsed ? "Expand" : "Collapse"}
-                        aria-expanded={!collapsed}
-                        onClick={() => toggleGroup(story.id)}
-                        className="agile:shrink-0 agile:px-1 agile:text-muted-foreground hover:agile:text-foreground"
-                      >
-                        {collapsed ? "▸" : "▾"}
-                      </button>
-                      <button
-                        type="button"
-                        title={story.title}
-                        className="agile:truncate agile:text-left agile:font-semibold hover:agile:underline"
-                        onClick={() => openTask(story.id)}
-                      >
-                        {story.title}
-                      </button>
-                      <span className="agile:shrink-0 agile:text-[10px] agile:text-muted-foreground">
-                        ({children.length})
-                      </span>
-                    </div>
-                    <span className="agile:shrink-0 agile:font-mono agile:text-[10px] agile:tabular-nums agile:text-muted-foreground">
-                      {rollup.planDays.toFixed(1)}/{rollup.actualDays.toFixed(1)}d
-                    </span>
-                  </div>
-
-                  {/* Read-only Dashed Roll-up Bracket Track */}
-                  <div className="agile:relative">
-                    <div
-                      style={{ gridTemplateColumns: `repeat(${buckets.length}, minmax(0, 1fr))` }}
-                      className="agile:grid agile:h-full"
-                    >
-                      {buckets.map((b) => (
-                        <div
-                          key={b.key}
-                          className={`agile:min-h-[44px] agile:border-l agile:border-border/60 ${
-                            b.isTodayBucket ? "agile:bg-blue-500/5" : ""
-                          }`}
-                        />
-                      ))}
-                    </div>
-                    {bounds && minStart && maxDue && (
-                      <div
-                        className="agile:pointer-events-none agile:absolute agile:inset-y-0 agile:flex agile:items-center agile:px-1"
-                        style={{
-                          left: `${(bounds.firstIdx / buckets.length) * 100}%`,
-                          width: `${((bounds.lastIdx - bounds.firstIdx + 1) / buckets.length) * 100}%`,
-                        }}
-                      >
-                        <div className="agile:flex agile:h-6 agile:w-full agile:items-center agile:justify-between agile:rounded agile:border agile:border-dashed agile:border-border agile:bg-muted/30 agile:px-2 agile:font-mono agile:text-[10px] agile:text-muted-foreground">
-                          <span className="agile:truncate">
-                            Roll-up {minStart.slice(5)} – {maxDue.slice(5)}
-                          </span>
-                          <span className="agile:shrink-0">
-                            {rollup.completedCount}/{rollup.totalCount}
-                          </span>
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                </div>
-
-                {!collapsed && scheduledChildren.map((child) => renderLeafRow(child, true))}
-              </div>
-            );
+              .filter((child) => poolIds.has(child.id));
+            return renderStoryGroup(sn, indentLevel, levelIdx + 1, childPool);
           })}
-          {unparented.map((task) => renderLeafRow(task, false))}
+          {unparented.length > 0 &&
+            renderGroupLevel(levelIdx + 1, unparented, indentLevel, `${keyPrefix}u/`)}
         </>
       );
     }
 
-    // Group by Assignee
+    // level === "assignee"
     const tasksByAssignee = new Map<string, PluginTask[]>();
-    for (const task of visibleScheduledTasks) {
-      if (rollups.nodeByTaskId.get(task.id)?.rollup.isParentRollup) continue;
+    for (const task of pool) {
+      if (isParentRollupTask(task)) continue;
       const key = task.assigneeId ?? "__unassigned__";
       const list = tasksByAssignee.get(key) ?? [];
       list.push(task);
@@ -1140,7 +1971,7 @@ export function AgileTimelineView({ workspaceId, projectId }: ProjectViewProps) 
         name: m.name,
         tasks: tasksByAssignee.get(m.id) ?? [],
       }))
-      .filter((lane) => lane.tasks.length > 0 || leaves.some((l) => l.userId === lane.id));
+      .filter((lane) => lane.tasks.length > 0 || (levelIdx === 0 && leaves.some((l) => l.userId === lane.id)));
 
     const unassignedTasks = tasksByAssignee.get("__unassigned__") ?? [];
     if (unassignedTasks.length > 0) {
@@ -1148,30 +1979,38 @@ export function AgileTimelineView({ workspaceId, projectId }: ProjectViewProps) 
     }
 
     return lanes.map((lane) => {
-      const collapsed = Boolean(collapsedGroups[lane.id]);
-      const lanePlan = lane.tasks.reduce(
-        (acc, item) => acc + (effortByTaskId[item.id]?.planDays ?? 0),
-        0,
+      const laneKey = `${keyPrefix}asg:${lane.id}`;
+      const collapsed = Boolean(collapsedGroups[laneKey]);
+      const lanePlan = roundCentiDays(
+        lane.tasks.reduce((acc, item) => acc + (effortByTaskId[item.id]?.planDays ?? 0), 0),
       );
       const isUnassigned = lane.id === "__unassigned__";
+      const padLeftPx = 12 + indentLevel * 18;
       return (
-        <div key={lane.id}>
-          <div className="agile:grid agile:min-h-[44px] agile:grid-cols-[280px_1fr] agile:border-b agile:border-border/70 agile:bg-muted/15 agile:text-xs">
-            <div className="agile:flex agile:items-center agile:justify-between agile:gap-2 agile:px-3 agile:py-1.5">
+        <div key={laneKey}>
+          <div
+            style={{ gridTemplateColumns: `${leftWidthPx}px ${trackWidthPx}px` }}
+            className="agile:grid agile:min-h-[44px] agile:border-b agile:border-border/70 agile:bg-muted/15 agile:text-xs"
+          >
+            <div
+              style={{ paddingLeft: `${padLeftPx}px` }}
+              className="agile:sticky agile:left-0 agile:z-20 agile:flex agile:items-center agile:justify-between agile:gap-2 agile:border-r agile:border-border agile:bg-card agile:py-1.5 agile:pr-3"
+            >
               <div className="agile:flex agile:min-w-0 agile:items-center agile:gap-1.5">
                 <button
                   type="button"
                   aria-label={collapsed ? "Expand" : "Collapse"}
                   aria-expanded={!collapsed}
-                  onClick={() => toggleGroup(lane.id)}
-                  className="agile:shrink-0 agile:px-1 agile:text-muted-foreground hover:agile:text-foreground"
+                  title={collapsed ? `Expand tasks for ${lane.name}` : `Collapse tasks for ${lane.name}`}
+                  onClick={() => toggleGroup(laneKey)}
+                  className="agile:inline-flex agile:h-6 agile:w-6 agile:shrink-0 agile:cursor-pointer agile:items-center agile:justify-center agile:rounded agile:text-muted-foreground agile:transition-colors agile:hover:bg-muted/70 agile:hover:text-foreground agile:focus-visible:outline-none agile:focus-visible:ring-1 agile:focus-visible:ring-ring"
                 >
                   {collapsed ? "▸" : "▾"}
                 </button>
                 <span className="agile:inline-flex agile:h-5 agile:w-5 agile:shrink-0 agile:items-center agile:justify-center agile:rounded-full agile:border agile:border-border agile:bg-muted/40 agile:font-mono agile:text-[9px]">
                   {isUnassigned ? "?" : getInitials(lane.name)}
                 </span>
-                <span title={lane.name} className="agile:truncate agile:font-semibold">
+                <span title={lane.name} className="agile:truncate agile:font-medium">
                   {lane.name}
                 </span>
               </div>
@@ -1181,7 +2020,7 @@ export function AgileTimelineView({ workspaceId, projectId }: ProjectViewProps) 
             </div>
             <div
               style={{ gridTemplateColumns: `repeat(${buckets.length}, minmax(0, 1fr))` }}
-              className="agile:grid"
+              className="agile:relative agile:z-0 agile:grid agile:overflow-hidden"
             >
               {buckets.map((b) => {
                 const { approvedFull, approvedHalf, waitingLeave } = isUnassigned
@@ -1191,14 +2030,14 @@ export function AgileTimelineView({ workspaceId, projectId }: ProjectViewProps) 
                   <div
                     key={b.key}
                     className={`agile:flex agile:min-h-[44px] agile:items-center agile:justify-center agile:border-l agile:border-border/60 ${
-                      b.isTodayBucket ? "agile:bg-blue-500/5" : ""
+                      b.isTodayBucket ? "agile:bg-info/6" : ""
                     } ${approvedFull ? "agile-hatch-leave" : ""}`}
                   >
                     {approvedFull ? (
                       <button
                         type="button"
                         onClick={() => setTimeoffModal({ open: true, record: approvedFull })}
-                        className="agile:font-mono agile:text-[9px]"
+                        className="agile:cursor-pointer agile:font-mono agile:text-[10px]"
                       >
                         {t("timeoff.leaveBadge")}
                       </button>
@@ -1206,7 +2045,7 @@ export function AgileTimelineView({ workspaceId, projectId }: ProjectViewProps) 
                       <button
                         type="button"
                         onClick={() => setTimeoffModal({ open: true, record: approvedHalf })}
-                        className="agile:font-mono agile:text-[9px]"
+                        className="agile:cursor-pointer agile:font-mono agile:text-[10px]"
                       >
                         {t("timeoff.halfBadge")}
                       </button>
@@ -1214,7 +2053,7 @@ export function AgileTimelineView({ workspaceId, projectId }: ProjectViewProps) 
                       <button
                         type="button"
                         onClick={() => setTimeoffModal({ open: true, record: waitingLeave })}
-                        className="agile:rounded agile:border agile:border-dashed agile:border-amber-500/60 agile:px-1 agile:font-mono agile:text-[9px] agile:text-amber-500"
+                        className="agile:cursor-pointer agile:rounded agile:border agile:border-dashed agile:border-warning/60 agile:px-1 agile:font-mono agile:text-[10px] agile:text-warning-foreground"
                       >
                         {t("timeoff.waitBadge")}
                       </button>
@@ -1224,82 +2063,165 @@ export function AgileTimelineView({ workspaceId, projectId }: ProjectViewProps) 
               })}
             </div>
           </div>
-          {!collapsed && lane.tasks.map((task) => renderLeafRow(task, true))}
+          {!collapsed && renderGroupLevel(levelIdx + 1, lane.tasks, indentLevel + 1, `${laneKey}/`)}
         </div>
       );
     });
   };
 
   const overloadedMembers = memberForecasts.filter((m) => m.overloaded);
+  const allLeafTasks = allTasks.filter((item) => allLeafTaskIdSet.has(item.id));
+  const groupLevelOptions: { value: TimelineGroupLevel; label: string }[] =
+    allowedGroupLevelsForScope(scope).map((lvl) => ({
+      value: lvl,
+      label: lvl === "project" ? "Project" : lvl === "story" ? "Story" : "Assignee",
+    }));
+  const groupSummaryLabel =
+    layout.groupBy.length === 0
+      ? "Flat"
+      : layout.groupBy
+          .map((g) => (g === "project" ? "Project" : g === "story" ? "Story" : "Assignee"))
+          .join(" › ");
 
   return (
-    <div className="agile:space-y-3 agile:p-3 agile:text-sm">
-      {/* Toolbar */}
-      <div className="agile:flex agile:flex-wrap agile:items-center agile:justify-between agile:gap-2">
+    <div
+      className={
+        scope === "project"
+          ? "agile:space-y-2.5 agile:px-4 agile:py-3 agile:text-sm agile:sm:px-6"
+          : "agile:space-y-2.5 agile:text-sm"
+      }
+    >
+      {/* Single Compact Timeline Toolbar */}
+      <div className="agile:relative agile:z-30 agile:flex agile:flex-wrap agile:items-center agile:justify-between agile:gap-2 agile:rounded-md agile:border agile:border-border agile:bg-card agile:px-2.5 agile:py-1.5">
         <div className="agile:flex agile:flex-wrap agile:items-center agile:gap-1.5">
-          {(["day", "week", "month"] as const).map((s) => (
-            <Button
-              key={s}
-              type="button"
-              size="xs"
-              variant={scale === s ? "default" : "outline"}
-              onClick={() => switchScale(s)}
-            >
-              {t(`timeline.${s}`)}
-            </Button>
-          ))}
-          <Button type="button" size="xs" variant="outline" onClick={() => pan(-1)}>
-            {t("timeline.prev")}
-          </Button>
+          <div
+            role="group"
+            aria-label="Zoom scale"
+            className="agile:inline-flex agile:items-center agile:gap-0.5 agile:rounded-md agile:border agile:border-border agile:bg-muted/40 agile:p-0.5"
+          >
+            {(["day", "week", "month"] as const).map((s) => (
+              <button
+                key={s}
+                type="button"
+                aria-pressed={scale === s}
+                onClick={() => switchScale(s)}
+                className={`agile:h-6 agile:min-w-[44px] agile:cursor-pointer agile:rounded-sm agile:px-2 agile:text-xs agile:font-medium agile:transition-colors agile:sm:min-w-0 ${
+                  scale === s
+                    ? "agile:bg-card agile:text-foreground"
+                    : "agile:text-muted-foreground agile:hover:text-foreground"
+                }`}
+              >
+                {t(`timeline.${s}`)}
+              </button>
+            ))}
+          </div>
+
           <Button
             type="button"
             size="xs"
             variant="outline"
-            disabled={isEmpty}
-            onClick={() => switchScale(scale)}
+            data-testid="timeline-today-btn"
+            className="agile:min-h-[44px] agile:sm:min-h-[28px]"
+            onClick={scrollToToday}
           >
             {t("timeline.jumpToday")}
           </Button>
-          <Button type="button" size="xs" variant="outline" onClick={() => pan(1)}>
-            {t("timeline.next")}
-          </Button>
+
+          <DateRangePicker
+            from={customRange.from}
+            to={customRange.to}
+            placeholder={t("timeline.dateRange")}
+            clearLabel="Clear (Auto Scroll)"
+            testId="timeline-range-btn"
+            popoverTestId="timeline-range-popover"
+            onChange={(next) => setCustomRange(next)}
+            onClear={() => {
+              setCustomRange({ from: "", to: "" });
+              autoScrolledScaleRef.current = null;
+            }}
+          />
+
           {dragTaskId && (
-            <span className="agile:ml-2 agile:font-mono agile:text-[11px] agile:text-blue-400">
-              Dragging task — drop onto a date column
+            <span className="agile:ml-1 agile:font-mono agile:text-[11px] agile:text-info-foreground">
+              Drop onto a date column.
             </span>
           )}
         </div>
 
         <div className="agile:flex agile:flex-wrap agile:items-center agile:gap-1.5">
-          <Button
-            type="button"
-            size="xs"
-            variant={groupMode === "story" ? "default" : "outline"}
-            onClick={() => setGroupMode("story")}
+          {/* Separated top-level mode switch: Timeline vs Capacity (no cramped stacking) */}
+          <div
+            role="group"
+            aria-label="View mode"
+            className="agile:inline-flex agile:items-center agile:gap-0.5 agile:rounded-md agile:border agile:border-border agile:bg-muted/40 agile:p-0.5"
           >
-            {t("timeline.groupStory")}
-          </Button>
-          <Button
-            type="button"
-            size="xs"
-            variant={groupMode === "assignee" ? "default" : "outline"}
-            onClick={() => setGroupMode("assignee")}
-          >
-            {t("timeline.groupAssignee")}
-          </Button>
-          <Button
-            type="button"
-            size="xs"
-            variant={unscheduledOpen ? "default" : "outline"}
-            onClick={() => setUnscheduledOpen((v) => !v)}
-          >
-            {t("timeline.unscheduled")} ({unscheduledTasks.length})
-          </Button>
+            <button
+              type="button"
+              aria-pressed={layout.viewMode === "timeline"}
+              data-testid="timeline-view-timeline"
+              onClick={() => updateLayout({ viewMode: "timeline" })}
+              className={`agile:h-6 agile:min-w-[44px] agile:cursor-pointer agile:rounded-sm agile:px-2.5 agile:text-xs agile:font-medium agile:transition-colors agile:sm:min-w-0 ${
+                layout.viewMode === "timeline"
+                  ? "agile:bg-card agile:text-foreground"
+                  : "agile:text-muted-foreground agile:hover:text-foreground"
+              }`}
+            >
+              Timeline
+            </button>
+            <button
+              type="button"
+              aria-pressed={layout.viewMode === "capacity"}
+              data-testid="timeline-view-capacity"
+              onClick={() => updateLayout({ viewMode: "capacity" })}
+              className={`agile:h-6 agile:min-w-[44px] agile:cursor-pointer agile:rounded-sm agile:px-2.5 agile:text-xs agile:font-medium agile:transition-colors agile:sm:min-w-0 ${
+                layout.viewMode === "capacity"
+                  ? "agile:bg-card agile:text-foreground"
+                  : "agile:text-muted-foreground agile:hover:text-foreground"
+              }`}
+            >
+              {t("timeline.capacity")}
+            </button>
+          </div>
+
+          {layout.viewMode === "timeline" && (
+            <>
+              <MultiSelectDropdown
+                label={t("timeline.group")}
+                testId="timeline-group-select"
+                align="right"
+                showOrderBadge={true}
+                preserveOptionOrder={false}
+                emptyHint="Flat list"
+                resetLabel="Flat"
+                options={groupLevelOptions}
+                selected={layout.groupBy}
+                onChange={(next) => updateLayout({ groupBy: next })}
+              />
+              <MultiSelectDropdown
+                label={t("timeline.columns")}
+                testId="timeline-columns-select"
+                align="right"
+                options={TIMELINE_COLUMN_OPTIONS}
+                selected={layout.columns}
+                onChange={(next) => updateLayout({ columns: next })}
+              />
+              <Button
+                type="button"
+                size="xs"
+                variant={unscheduledOpen ? "secondary" : "outline"}
+                className="agile:min-h-[44px] agile:sm:min-h-[28px]"
+                onClick={() => setUnscheduledOpen((v) => !v)}
+              >
+                {t("timeline.unscheduled")} ({unscheduledTasks.length})
+              </Button>
+            </>
+          )}
           {canUpdateTasks && (
             <Button
               type="button"
               size="xs"
               variant="outline"
+              className="agile:min-h-[44px] agile:sm:min-h-[28px]"
               onClick={() => setTimeoffModal({ open: true, defaultDate: localToday })}
             >
               {t("timeoff.add")}
@@ -1309,7 +2231,7 @@ export function AgileTimelineView({ workspaceId, projectId }: ProjectViewProps) 
       </div>
 
       {/* Truncation or Leave Conflict Banner */}
-      {(summaryQuery.data?.truncated ||
+      {(truncated ||
         timeoffQuery.data?.timeoffTruncated ||
         timeoffQuery.data?.holidayTruncated) && (
         <div className="agile:rounded agile:border agile:border-border agile:bg-muted/30 agile:px-3 agile:py-1.5 agile:text-xs">
@@ -1320,7 +2242,7 @@ export function AgileTimelineView({ workspaceId, projectId }: ProjectViewProps) 
       {conflict && (
         <div
           role="alert"
-          className="agile:flex agile:flex-wrap agile:items-center agile:justify-between agile:gap-2 agile:rounded-md agile:border agile:border-amber-500/50 agile:bg-amber-500/10 agile:px-3 agile:py-2 agile:text-xs"
+          className="agile:flex agile:flex-wrap agile:items-center agile:justify-between agile:gap-2 agile:rounded-md agile:border agile:border-warning/50 agile:bg-warning/10 agile:px-3 agile:py-2 agile:text-xs"
         >
           <span>
             {t("timeline.leaveConflictTitle")}: <strong>{conflict.task.title}</strong> (
@@ -1345,11 +2267,11 @@ export function AgileTimelineView({ workspaceId, projectId }: ProjectViewProps) 
         </div>
       )}
 
-      {/* Main Content: Optional Unscheduled Left Tray + Timeline Grid */}
+      {/* Unified Timeline Grid (with optional inline toggleable Capacity section) */}
       <div className="agile:flex agile:flex-col agile:gap-3 agile:lg:flex-row">
         {unscheduledOpen && (
-          <aside className="agile:shrink-0 agile:space-y-2 agile:rounded-md agile:border agile:border-border agile:bg-muted/15 agile:p-3 agile:lg:w-[260px]">
-            <div className="agile:flex agile:items-center agile:justify-between agile:text-xs agile:font-semibold">
+          <aside className="agile:shrink-0 agile:space-y-2 agile:rounded-md agile:border agile:border-border agile:bg-card agile:p-3 agile:lg:w-[260px]">
+            <div className="agile:flex agile:items-center agile:justify-between agile:text-xs agile:font-medium">
               <span>{t("timeline.unscheduled")}</span>
               <Badge variant="outline" size="sm">
                 {unscheduledTasks.length}
@@ -1377,7 +2299,7 @@ export function AgileTimelineView({ workspaceId, projectId }: ProjectViewProps) 
                       setDragFromUnscheduled(false);
                       setDragOverTarget(null);
                     }}
-                    className="agile:cursor-grab agile:space-y-1.5 agile:rounded agile:border agile:border-border agile:bg-background agile:p-2 agile:text-xs active:agile:cursor-grabbing"
+                    className="agile:cursor-grab agile:space-y-1.5 agile:rounded-md agile:border agile:border-border agile:bg-background agile:p-2 agile:text-xs agile:active:cursor-grabbing"
                   >
                     <div className="agile:flex agile:items-center agile:justify-between agile:font-mono agile:text-[10px] agile:text-muted-foreground">
                       <span>{ut.number != null ? `#${ut.number}` : "Task"}</span>
@@ -1386,7 +2308,7 @@ export function AgileTimelineView({ workspaceId, projectId }: ProjectViewProps) 
                     <button
                       type="button"
                       title={ut.title}
-                      className="agile:block agile:w-full agile:truncate agile:text-left agile:font-medium hover:agile:underline"
+                      className="agile:block agile:w-full agile:cursor-pointer agile:truncate agile:text-left agile:font-medium agile:hover:underline"
                       onClick={() => openTask(ut.id)}
                     >
                       {ut.title}
@@ -1396,7 +2318,7 @@ export function AgileTimelineView({ workspaceId, projectId }: ProjectViewProps) 
                         type="button"
                         size="xs"
                         variant="outline"
-                        className="agile:min-h-[32px] agile:w-full"
+                        className="agile:min-h-[44px] agile:sm:min-h-[28px] agile:w-full"
                         onClick={() =>
                           void applyCandidateSchedule(ut, "move", localToday, localToday, true)
                         }
@@ -1412,145 +2334,383 @@ export function AgileTimelineView({ workspaceId, projectId }: ProjectViewProps) 
         )}
 
         <div className="agile:min-w-0 agile:flex-1">
-          {isEmpty ? (
-            <div className="agile:flex agile:flex-col agile:items-center agile:gap-2 agile:rounded-md agile:border agile:border-border agile:p-10 agile:text-center">
-              <p className="agile:font-medium agile:text-balance">{t("timeline.noScheduled")}</p>
-              <p className="agile:max-w-prose agile:text-xs agile:text-pretty agile:text-muted-foreground">
-                {scheduledAllCount === 0 ? t("timeline.noScheduledHint") : t("timeline.filteredEmpty")}
-              </p>
-              {scheduledAllCount === 0 && unscheduledTasks.length > 0 && (
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  onClick={() => setUnscheduledOpen(true)}
-                >
-                  {t("timeline.openUnscheduled")}
-                </Button>
-              )}
-            </div>
-          ) : (
-            <div className="agile:overflow-x-auto agile:rounded-md agile:border agile:border-border agile:bg-background">
-              <div className="agile:min-w-[820px]">
-                {/* Header Row */}
-                <div className="agile:grid agile:grid-cols-[280px_1fr] agile:border-b agile:border-border agile:bg-muted/20 agile:text-xs">
-                  <div className="agile:flex agile:items-center agile:justify-between agile:px-3 agile:py-2 agile:font-medium">
-                    <span>
-                      {groupMode === "story"
-                        ? t("timeline.groupStory")
-                        : t("timeline.groupAssignee")}
-                    </span>
-                    <span className="agile:font-mono agile:text-[10px] agile:tabular-nums agile:text-muted-foreground">
-                      Plan / Act
-                    </span>
-                  </div>
-                  <div
-                    style={{ gridTemplateColumns: `repeat(${buckets.length}, minmax(0, 1fr))` }}
-                    className="agile:grid"
+          {layout.viewMode === "timeline" ? (
+            isEmpty ? (
+              <div className="agile:flex agile:flex-col agile:items-center agile:gap-2 agile:rounded-md agile:border agile:border-border agile:bg-card agile:p-10 agile:text-center">
+                <p className="agile:font-medium agile:text-balance">{t("timeline.noScheduled")}</p>
+                <p className="agile:max-w-prose agile:text-xs agile:text-pretty agile:text-muted-foreground">
+                  {scheduledAllCount === 0 ? t("timeline.noScheduledHint") : t("timeline.filteredEmpty")}
+                </p>
+                {scheduledAllCount === 0 && unscheduledTasks.length > 0 && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={() => setUnscheduledOpen(true)}
                   >
-                    {buckets.map((b) => (
-                      <div
-                        key={b.key}
-                        className={`agile:border-l agile:border-border/60 agile:px-1 agile:py-1.5 agile:text-center ${
-                          b.isTodayBucket
-                            ? "agile:bg-blue-500/10 agile:text-blue-600 dark:agile:text-blue-400"
-                            : ""
-                        }`}
-                      >
-                        {b.subLabel && (
-                          <div className="agile:text-[10px] agile:opacity-80">{b.subLabel}</div>
-                        )}
-                        <div className="agile:font-mono agile:text-[11px] agile:font-semibold agile:tabular-nums">
-                          {b.label}
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-
-                {/* Grouped Timeline Rows */}
-                {renderGroupedRows()}
-
-                {/* Bottom Dynamic Workload Forecast Matrix */}
-                <div className="agile:border-t agile:border-border agile:bg-muted/20">
-                  <div className="agile:flex agile:flex-wrap agile:items-center agile:justify-between agile:gap-2 agile:border-b agile:border-border/60 agile:px-3 agile:py-2 agile:text-xs">
-                    <span className="agile:font-semibold">
-                      {t("timeline.forecast")} · {settings.dailyCapacityDays.toFixed(1)}d/day
-                    </span>
-                    {overloadedMembers.length > 0 && (
-                      <Badge variant="destructive" size="sm">
-                        {overloadedMembers.length} overloaded
-                      </Badge>
-                    )}
-                  </div>
-
-                  {memberForecasts.map((member) => (
+                    {t("timeline.openUnscheduled")}
+                  </Button>
+                )}
+              </div>
+            ) : (
+              <div
+                className={`agile:relative agile:z-0 agile:flex agile:flex-col agile:overflow-hidden agile:rounded-md agile:border agile:border-border agile:bg-card ${
+                  scope === "project"
+                    ? "agile:max-h-[calc(100dvh-176px)]"
+                    : "agile:max-h-[calc(100dvh-168px)]"
+                }`}
+              >
+                <div
+                  ref={scrollRef}
+                  onScroll={handleTimelineScroll}
+                  data-testid="timeline-scroll-container"
+                  className="agile:relative agile:z-0 agile:min-h-0 agile:flex-1 agile:overflow-auto"
+                >
+                  <div style={{ width: `${leftWidthPx + trackWidthPx}px`, minWidth: "100%" }}>
+                    {/* Sticky Date Header Row */}
                     <div
-                      key={member.id}
-                      className="agile:grid agile:min-h-[40px] agile:grid-cols-[280px_1fr] agile:border-b agile:border-border/50 agile:text-xs last:agile:border-b-0"
+                      style={{ gridTemplateColumns: `${leftWidthPx}px ${trackWidthPx}px` }}
+                      className="agile:sticky agile:top-0 agile:z-30 agile:grid agile:border-b agile:border-border agile:bg-card agile:text-xs"
                     >
-                      <div className="agile:flex agile:items-center agile:justify-between agile:gap-2 agile:px-3 agile:py-1.5">
-                        <div className="agile:flex agile:min-w-0 agile:items-center agile:gap-1.5">
-                          <span className="agile:inline-flex agile:h-5 agile:w-5 agile:shrink-0 agile:items-center agile:justify-center agile:rounded-full agile:border agile:border-border agile:bg-muted/40 agile:font-mono agile:text-[9px]">
-                            {member.isUnassigned ? "?" : getInitials(member.name)}
-                          </span>
-                          <span title={member.name} className="agile:truncate agile:font-medium">
-                            {member.name}
-                          </span>
-                        </div>
-                        <Badge variant={member.overloaded ? "destructive" : "outline"} size="sm">
-                          {member.isUnassigned
-                            ? `${member.totalLoad.toFixed(1)}d`
-                            : `${member.totalLoad.toFixed(1)} / ${member.totalCap.toFixed(1)}d`}
-                        </Badge>
+                      <div className="agile:sticky agile:left-0 agile:z-20 agile:flex agile:items-center agile:justify-between agile:gap-2 agile:border-r agile:border-border agile:bg-card agile:py-2 agile:pl-3 agile:pr-3 agile:font-medium">
+                        <span className="agile:truncate">{groupSummaryLabel}</span>
+                        {renderMetaHeaders()}
                       </div>
-
                       <div
                         style={{ gridTemplateColumns: `repeat(${buckets.length}, minmax(0, 1fr))` }}
-                        className="agile:grid"
+                        className="agile:relative agile:z-0 agile:grid agile:bg-card"
                       >
-                        {member.cells.map((cell) => {
-                          const cellOver = !member.isUnassigned && cell.load > cell.cap;
-                          return (
-                            <button
-                              key={cell.key}
-                              type="button"
-                              disabled={!canUpdateTasks || member.isUnassigned}
-                              aria-label={`${member.name} · ${cell.startDate}`}
-                              onClick={() =>
-                                !member.isUnassigned &&
-                                setTimeoffModal({
-                                  open: true,
-                                  defaultUserId: member.id,
-                                  defaultDate: cell.startDate,
-                                  record: cell.approvedFull ?? cell.approvedHalf ?? cell.waitingLeave,
-                                })
-                              }
-                              className={`agile-hover-cell agile:flex agile:min-h-[40px] agile:cursor-pointer agile:items-center agile:justify-center agile:border-l agile:border-border/60 agile:px-1 agile:font-mono agile:text-[10px] agile:tabular-nums agile:transition-colors disabled:agile:cursor-default ${
-                                cell.isTodayBucket ? "agile:bg-blue-500/5" : ""
-                              } ${cell.approvedFull ? "agile-hatch-leave" : ""} ${
-                                cellOver
-                                  ? "agile:bg-rose-500/15 agile:font-semibold agile:text-rose-500"
-                                  : cell.load > 0
-                                    ? "agile:text-foreground"
-                                    : "agile:text-muted-foreground"
-                              }`}
-                            >
-                              {cell.approvedFull
-                                ? t("timeoff.leaveBadge")
-                                : cell.waitingLeave
-                                  ? `${t("timeoff.waitBadge")}?`
-                                  : scale === "day"
-                                    ? `${cell.load.toFixed(1)}d`
-                                    : cellOver
-                                      ? `${cell.load.toFixed(1)}/${cell.cap.toFixed(1)}d`
-                                      : `${cell.load.toFixed(1)}d`}
-                            </button>
-                          );
-                        })}
+                        {buckets.map((b) => (
+                          <div
+                            key={b.key}
+                            ref={b.isTodayBucket ? todayColRef : undefined}
+                            className={`agile:border-l agile:border-border/60 agile:px-1 agile:py-1.5 agile:text-center ${
+                              b.isTodayBucket
+                                ? "agile:bg-info/10 agile:text-info-foreground"
+                                : ""
+                            }`}
+                          >
+                            {b.subLabel && (
+                              <div className="agile:text-[10px] agile:opacity-80">{b.subLabel}</div>
+                            )}
+                            <div className="agile:font-mono agile:text-[11px] agile:font-medium agile:tabular-nums">
+                              {b.label}
+                            </div>
+                          </div>
+                        ))}
                       </div>
                     </div>
-                  ))}
+
+                    {/* Dynamic Grouped Timeline Rows */}
+                    {renderGroupLevel(0, visibleScheduledTasks, 0, "")}
+                  </div>
+                </div>
+              </div>
+            )
+          ) : (
+            /* Dedicated Full-Height Capacity & Forecast Matrix (separated from Timeline rows) */
+            <div
+              className={`agile:relative agile:z-0 agile:flex agile:flex-col agile:overflow-hidden agile:rounded-md agile:border agile:border-border agile:bg-card ${
+                scope === "project"
+                  ? "agile:max-h-[calc(100dvh-176px)]"
+                  : "agile:max-h-[calc(100dvh-168px)]"
+              }`}
+            >
+              <div
+                ref={capacityScrollRef}
+                onScroll={handleCapacityScroll}
+                data-testid="inline-capacity-panel"
+                className="agile:relative agile:z-0 agile:min-h-0 agile:flex-1 agile:overflow-auto"
+              >
+                <div style={{ width: `${capacityLeftWidthPx + trackWidthPx}px`, minWidth: "100%" }}>
+                  {/* Sticky Header Row matching Timeline Date Grid */}
+                  <div
+                    style={{ gridTemplateColumns: `${capacityLeftWidthPx}px ${trackWidthPx}px` }}
+                    className="agile:sticky agile:top-0 agile:z-30 agile:grid agile:border-b agile:border-border agile:bg-card agile:text-xs"
+                  >
+                    <div className="agile:sticky agile:left-0 agile:z-20 agile:flex agile:items-center agile:justify-between agile:gap-2 agile:border-r agile:border-border agile:bg-card agile:px-3 agile:py-2">
+                      <div className="agile:flex agile:min-w-0 agile:items-center agile:gap-2">
+                        <span className="agile:font-medium">Member</span>
+                        <span className="agile:font-mono agile:text-[10px] agile:text-muted-foreground">
+                          {settings.dailyCapacityDays.toFixed(1)}d/day
+                        </span>
+                        {scope === "project" && (
+                          <span className="agile:truncate agile:text-[10px] agile:text-muted-foreground">
+                            · Project scope only
+                          </span>
+                        )}
+                      </div>
+                      <div className="agile:flex agile:shrink-0 agile:items-center agile:gap-2 agile:font-mono agile:text-[10px] agile:font-medium agile:text-muted-foreground">
+                        <span className="agile:w-[86px] agile:text-right">Load / Cap</span>
+                        {showCrossProjectClaims && (
+                          <span className="agile:w-[68px] agile:text-right">Free</span>
+                        )}
+                      </div>
+                    </div>
+                    <div
+                      style={{ gridTemplateColumns: `repeat(${buckets.length}, minmax(0, 1fr))` }}
+                      className="agile:relative agile:z-0 agile:grid agile:bg-card"
+                    >
+                      {buckets.map((b) => (
+                        <div
+                          key={b.key}
+                          className={`agile:border-l agile:border-border/60 agile:px-1 agile:py-1.5 agile:text-center ${
+                            b.isTodayBucket
+                              ? "agile:bg-info/10 agile:text-info-foreground"
+                              : ""
+                          }`}
+                        >
+                          {b.subLabel && (
+                            <div className="agile:text-[10px] agile:opacity-80">{b.subLabel}</div>
+                          )}
+                          <div className="agile:font-mono agile:text-[11px] agile:font-medium agile:tabular-nums">
+                            {b.label}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+
+                  {memberForecasts.map((member) => {
+                    const expanded = Boolean(expandedCapacityMembers[member.id]);
+                    const canEditMember =
+                      canUpdateTasks && (member.id === currentUser?.id || canManageSettings);
+                    const memberFree =
+                      showCrossProjectClaims && !member.isUnassigned
+                        ? roundCentiDays(Math.max(0, member.totalCap - member.totalLoad))
+                        : 0;
+                    const memberTasks =
+                      expanded && !member.isUnassigned
+                        ? allLeafTasks.filter((task) => {
+                            if (task.assigneeId === member.id) return true;
+                            const wl = normalizeTaskWorklogs(effortByTaskId[task.id]);
+                            return buckets.some((b) =>
+                              eachDayUtc(b.startDate, b.endDate).some((d) =>
+                                Boolean(wl[d]?.[member.id]),
+                              ),
+                            );
+                          })
+                        : [];
+
+                    return (
+                      <div
+                        key={member.id}
+                        className="agile:border-b agile:border-border/50 last:agile:border-b-0"
+                      >
+                        <div
+                          style={{ gridTemplateColumns: `${capacityLeftWidthPx}px ${trackWidthPx}px` }}
+                          className="agile:grid agile:min-h-[48px] agile:text-xs"
+                        >
+                          <div className="agile:sticky agile:left-0 agile:z-20 agile:flex agile:items-center agile:justify-between agile:gap-2 agile:border-r agile:border-border agile:bg-card agile:px-3 agile:py-2">
+                            <div className="agile:flex agile:min-w-0 agile:items-center agile:gap-2">
+                              {!member.isUnassigned ? (
+                                <button
+                                  type="button"
+                                  aria-label={`Toggle tasks for ${member.name}`}
+                                  aria-expanded={expanded}
+                                  onClick={() =>
+                                    setExpandedCapacityMembers((prev) => ({
+                                      ...prev,
+                                      [member.id]: !prev[member.id],
+                                    }))
+                                  }
+                                  className="agile:inline-flex agile:h-6 agile:w-6 agile:shrink-0 agile:cursor-pointer agile:items-center agile:justify-center agile:rounded agile:text-muted-foreground agile:hover:bg-muted/70 agile:hover:text-foreground"
+                                >
+                                  {expanded ? "▾" : "▸"}
+                                </button>
+                              ) : (
+                                <span className="agile:w-6 agile:shrink-0" />
+                              )}
+                              <span className="agile:inline-flex agile:h-5 agile:w-5 agile:shrink-0 agile:items-center agile:justify-center agile:rounded-full agile:border agile:border-border agile:bg-muted/40 agile:font-mono agile:text-[9px]">
+                                {member.isUnassigned ? "?" : getInitials(member.name)}
+                              </span>
+                              <span title={member.name} className="agile:truncate agile:font-medium">
+                                {member.name}
+                              </span>
+                            </div>
+
+                            <div className="agile:flex agile:shrink-0 agile:items-center agile:gap-2 agile:font-mono agile:text-[11px] agile:tabular-nums">
+                              <span
+                                className={`agile:w-[86px] agile:text-right ${
+                                  showCrossProjectClaims && member.overloaded
+                                    ? "agile:font-medium agile:text-destructive-foreground"
+                                    : "agile:text-foreground"
+                                }`}
+                              >
+                                {member.isUnassigned
+                                  ? `${member.totalLoad.toFixed(1)}d`
+                                  : `${member.totalLoad.toFixed(1)} / ${member.totalCap.toFixed(1)}d`}
+                              </span>
+                              {showCrossProjectClaims && (
+                                <span className="agile:w-[68px] agile:text-right agile:text-muted-foreground">
+                                  {member.isUnassigned
+                                    ? "—"
+                                    : memberFree > 0
+                                      ? t("dashboard.freeBuffer", { days: memberFree.toFixed(1) })
+                                      : "0.0d"}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+
+                          <div
+                            style={{ gridTemplateColumns: `repeat(${buckets.length}, minmax(0, 1fr))` }}
+                            className="agile:relative agile:z-0 agile:grid agile:overflow-hidden"
+                          >
+                            {member.cells.map((cell) => {
+                              const cellOver =
+                                showCrossProjectClaims &&
+                                !member.isUnassigned &&
+                                cell.load > cell.cap;
+                              return (
+                                <button
+                                  key={cell.key}
+                                  type="button"
+                                  disabled={!canUpdateTasks || member.isUnassigned}
+                                  title={
+                                    member.isUnassigned
+                                      ? `Unassigned load: ${cell.load.toFixed(1)}d`
+                                      : `${member.name} · ${cell.startDate}: ${cell.load.toFixed(1)}d assigned / ${cell.cap.toFixed(1)}d capacity${cellOver ? ` (+${(cell.load - cell.cap).toFixed(1)}d over)` : ""}.`
+                                  }
+                                  aria-label={`${member.name} · ${cell.startDate}`}
+                                  onClick={() =>
+                                    !member.isUnassigned &&
+                                    setTimeoffModal({
+                                      open: true,
+                                      defaultUserId: member.id,
+                                      defaultDate: cell.startDate,
+                                      record: cell.approvedFull ?? cell.approvedHalf ?? cell.waitingLeave,
+                                    })
+                                  }
+                                  className={`agile-hover-cell agile:flex agile:min-h-[48px] agile:min-w-[44px] agile:cursor-pointer agile:items-center agile:justify-center agile:border-l agile:border-border/60 agile:px-1 agile:font-mono agile:text-[11px] agile:tabular-nums agile:transition-colors agile:disabled:cursor-default ${
+                                    cell.isTodayBucket ? "agile:bg-info/6" : ""
+                                  } ${cell.approvedFull ? "agile-hatch-leave" : ""} ${
+                                    cellOver
+                                      ? "agile:bg-destructive/15 agile:font-medium agile:text-destructive-foreground"
+                                      : cell.load > 0
+                                        ? "agile:text-foreground"
+                                        : "agile:text-muted-foreground"
+                                  }`}
+                                >
+                                  {cell.approvedFull
+                                    ? t("timeoff.leaveBadge")
+                                    : cell.waitingLeave
+                                      ? `${t("timeoff.waitBadge")}?`
+                                      : scale === "day"
+                                        ? `${cell.load.toFixed(1)}d`
+                                        : cellOver
+                                          ? `${cell.load.toFixed(1)}/${cell.cap.toFixed(1)}d`
+                                          : `${cell.load.toFixed(1)}d`}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+
+                        {/* Expanded Member Task Breakdown */}
+                        {expanded &&
+                          (memberTasks.length === 0 ? (
+                            <div
+                              style={{ gridTemplateColumns: `${capacityLeftWidthPx}px ${trackWidthPx}px` }}
+                              className="agile:grid agile:border-t agile:border-border/40 agile:text-xs agile:text-muted-foreground"
+                            >
+                              <div className="agile:sticky agile:left-0 agile:z-20 agile:border-r agile:border-border agile:bg-card agile:px-10 agile:py-2">
+                                No assigned or logged tasks in range.
+                              </div>
+                              <div />
+                            </div>
+                          ) : (
+                            memberTasks.map((mt) => {
+                              const slug = projectSlugById[mt.projectId];
+                              const wl = normalizeTaskWorklogs(effortByTaskId[mt.id]);
+                              const norm = normalizeTaskDates(mt);
+                              const doc = effortByTaskId[mt.id];
+                              const plannedDist =
+                                norm && doc && doc.planDays > 0
+                                  ? distributePlanDaysOverSpan({
+                                      planDays: doc.planDays,
+                                      startDate: norm.startDate,
+                                      dueDate: norm.dueDate,
+                                      assigneeId: mt.assigneeId,
+                                      workingDays: settings.workingDays,
+                                      dailyCapacityDays: settings.dailyCapacityDays,
+                                      leaves,
+                                      holidays,
+                                    })
+                                  : {};
+                              return (
+                                <div
+                                  key={`${member.id}:${mt.id}`}
+                                  style={{ gridTemplateColumns: `${capacityLeftWidthPx}px ${trackWidthPx}px` }}
+                                  className="agile:grid agile:min-h-[40px] agile:border-t agile:border-border/40 agile:text-xs"
+                                >
+                                  <div className="agile:sticky agile:left-0 agile:z-20 agile:flex agile:items-center agile:gap-1.5 agile:border-r agile:border-border agile:bg-card agile:py-1.5 agile:pl-10 agile:pr-3">
+                                    {slug && mt.number != null && (
+                                      <span className="agile:shrink-0 agile:font-mono agile:text-[10px] agile:text-muted-foreground">
+                                        {slug.toUpperCase()}-{mt.number}
+                                      </span>
+                                    )}
+                                    <button
+                                      type="button"
+                                      title={mt.title}
+                                      onClick={() => openTask(mt.id)}
+                                      className="agile:cursor-pointer agile:truncate agile:text-left agile:hover:underline"
+                                    >
+                                      {mt.title}
+                                    </button>
+                                  </div>
+                                  <div
+                                    style={{ gridTemplateColumns: `repeat(${buckets.length}, minmax(0, 1fr))` }}
+                                    className="agile:relative agile:z-0 agile:grid agile:overflow-hidden"
+                                  >
+                                    {buckets.map((bucket) => {
+                                      const days = eachDayUtc(bucket.startDate, bucket.endDate);
+                                      let loggedSum = 0;
+                                      let plannedSum = 0;
+                                      for (const d of days) {
+                                        loggedSum += wl[d]?.[member.id]?.actualDays ?? 0;
+                                        if (mt.assigneeId === member.id) {
+                                          plannedSum += plannedDist[d] ?? 0;
+                                        }
+                                      }
+                                      const isPast = bucket.endDate <= localToday;
+                                      const val = roundCentiDays(isPast ? loggedSum : plannedSum);
+                                      return (
+                                        <button
+                                          key={bucket.key}
+                                          type="button"
+                                          aria-label={`${member.name} · ${mt.title} · ${bucket.startDate}`}
+                                          onClick={() =>
+                                            setDailyModal({
+                                              task: mt,
+                                              date: bucket.startDate,
+                                              compactMode: true,
+                                              targetUserId: member.id,
+                                              readOnly: !canEditMember,
+                                            })
+                                          }
+                                          className={`agile-hover-cell agile:flex agile:min-h-[40px] agile:min-w-[44px] agile:cursor-pointer agile:items-center agile:justify-center agile:border-l agile:border-border/60 agile:px-1 agile:font-mono agile:text-[11px] agile:tabular-nums ${
+                                            bucket.isTodayBucket ? "agile:bg-info/6" : ""
+                                          } ${
+                                            val > 0
+                                              ? isPast
+                                                ? "agile:font-medium agile:text-foreground"
+                                                : "agile:text-muted-foreground agile:italic"
+                                              : "agile:text-muted-foreground/45"
+                                          }`}
+                                        >
+                                          {val > 0 ? val.toFixed(1) : "·"}
+                                        </button>
+                                      );
+                                    })}
+                                  </div>
+                                </div>
+                              );
+                            })
+                          ))}
+                      </div>
+                    );
+                  })}
                 </div>
               </div>
             </div>
@@ -1563,15 +2723,20 @@ export function AgileTimelineView({ workspaceId, projectId }: ProjectViewProps) 
           open={Boolean(dailyModal)}
           onClose={() => setDailyModal(null)}
           workspaceId={workspaceId}
-          projectId={projectId}
+          projectId={dailyModal.task.projectId}
           task={dailyModal.task}
-          columns={project?.columns ?? []}
+          columns={columnsByProjectId[dailyModal.task.projectId] ?? []}
           initialDate={dailyModal.date}
           effortDoc={effortByTaskId[dailyModal.task.id]}
-          allTasks={allTasks}
+          allTasks={tasksByProjectId[dailyModal.task.projectId] ?? allTasks}
           canUpdateTasks={canUpdateTasks}
           canUpdateProjects={canUpdateProjects}
           mirrorCustomFields={settings.mirrorCustomFields}
+          compactMode={dailyModal.compactMode}
+          targetUserId={dailyModal.targetUserId}
+          members={members}
+          canManageSettings={canManageSettings}
+          readOnly={dailyModal.readOnly}
         />
       )}
 
@@ -1591,5 +2756,77 @@ export function AgileTimelineView({ workspaceId, projectId }: ProjectViewProps) 
         defaultDate={timeoffModal.defaultDate}
       />
     </div>
+  );
+}
+
+/**
+ * Thin project-scoped wrapper calling `useProjectView()` and delegating to pure-props `HybridTimelineGrid`.
+ */
+export function AgileTimelineView({ workspaceId, projectId }: ProjectViewProps) {
+  const t = useT();
+  const { tasks, allTasks, isLoading: viewLoading, error: viewError } = useProjectView();
+  const projectQuery = useProject(projectId);
+  const relationsQuery = useProjectRelations(projectId);
+  const membersQuery = useWorkspaceMembers(workspaceId);
+  const capsQuery = useWorkspaceCapabilities(workspaceId);
+  const labelsQuery = useWorkspaceLabels(workspaceId);
+  const summaryQuery = useProjectSummary(
+    workspaceId,
+    projectId,
+    allTasks.map((item) => item.id),
+  );
+
+  if (
+    viewLoading ||
+    projectQuery.isLoading ||
+    relationsQuery.isLoading ||
+    summaryQuery.isLoading
+  ) {
+    return (
+      <div className="agile:space-y-2 agile:p-4" data-testid="timeline-loading">
+        <Skeleton className="agile:h-10 agile:w-full" />
+        <Skeleton className="agile:h-40 agile:w-full" />
+      </div>
+    );
+  }
+
+  if (viewError || projectQuery.error || relationsQuery.error || summaryQuery.error) {
+    return (
+      <div className="agile:flex agile:flex-col agile:items-center agile:gap-2 agile:p-8 agile:text-sm">
+        <p>Failed to load Agile Timeline.</p>
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          onClick={() => void Promise.all([relationsQuery.refetch(), summaryQuery.refetch()])}
+        >
+          {t("common.retry")}
+        </Button>
+      </div>
+    );
+  }
+
+  const project = projectQuery.data;
+  const projects: WorkspaceProjectDTO[] = project
+    ? [{ id: project.id, name: project.name, slug: project.slug }]
+    : [{ id: projectId, name: projectId, slug: projectId }];
+
+  return (
+    <HybridTimelineGrid
+      scope="project"
+      workspaceId={workspaceId}
+      projects={projects}
+      tasks={tasks}
+      allTasks={allTasks}
+      relationsByProjectId={{ [projectId]: relationsQuery.data ?? [] }}
+      effortByTaskId={summaryQuery.data?.tasks ?? {}}
+      columnsByProjectId={{ [projectId]: project?.columns ?? [] }}
+      workspaceLabels={labelsQuery.data?.labels ?? []}
+      members={membersQuery.data ?? []}
+      capabilities={capsQuery.data}
+      truncated={Boolean(summaryQuery.data?.truncated)}
+      workspaceComplete={false}
+      isFiltered={tasks.length !== allTasks.length}
+    />
   );
 }

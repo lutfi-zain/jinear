@@ -33,6 +33,7 @@ describe("web hooks & Custom Field mirror helper", () => {
       from: "2025-12-19",
       to: "2026-12-25",
       outOfBounds: false,
+      clamped: true,
     });
   });
 

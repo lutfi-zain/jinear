@@ -10,12 +10,23 @@ import {
   normalizeTaskDates,
   todayLocal,
 } from "../src/shared/dates";
-import { computeStoryRollups, getAncestorClosure } from "../src/shared/rollup";
+import {
+  computeStoryRollups,
+  computeTaskActualDays,
+  computeTaskActualDaysByUser,
+  getAncestorClosure,
+  isTaskLatestBlockerActive,
+  normalizeTaskWorklogs,
+} from "../src/shared/rollup";
 import {
   createTimeoffBodySchema,
+  getEffectivePlanUpdatedAt,
   putApproversBodySchema,
+  safeUserIdSchema,
   sanitizeAgileSettings,
+  savedViewConfigSchema,
   timeoffQuerySchema,
+  type TaskEffortDocument,
 } from "../src/shared/schemas";
 import {
   computeInitialPlanDaysForUnscheduledDrop,
@@ -342,5 +353,200 @@ describe("shared capacity, remainder-safe spread & timeline leave-skip math", ()
         holidays,
       }),
     ).toBe(1.5);
+  });
+});
+
+describe("V2 multi-user worklogs, planUpdatedAt, and SavedView schemas", () => {
+  it("sums multi-user worklogs > 3.0d on the same date, synthesizes legacy dailyLogs, and preserves completed-task follow-up", () => {
+    const doc: TaskEffortDocument = {
+      planDays: 4,
+      planUpdatedAt: "2026-12-10T00:00:00Z",
+      dailyLogs: {
+        "2026-12-18": {
+          actualDays: 1.0,
+          note: "Legacy work",
+          isBlocker: false,
+          updatedAt: "2026-12-18T09:00:00Z",
+          updatedBy: "user-rs",
+        },
+        "2026-12-19": {
+          actualDays: 0.5,
+          note: "Missing updatedBy legacy",
+          isBlocker: false,
+          updatedAt: "2026-12-19T09:00:00Z",
+          updatedBy: "",
+        },
+      },
+      worklogs: {
+        "2026-12-21": {
+          "user-rs": {
+            actualDays: 2.0,
+            note: "Parser",
+            isBlocker: false,
+            updatedAt: "2026-12-21T10:00:00Z",
+            updatedBy: "user-rs",
+          },
+          "user-dk": {
+            actualDays: 1.5,
+            note: "QA review",
+            isBlocker: true,
+            updatedAt: "2026-12-21T11:00:00Z",
+            updatedBy: "user-dk",
+          },
+        },
+        "2026-12-22": {
+          "user-rs": {
+            actualDays: 0.5,
+            note: "Follow-up rounding edge case",
+            isBlocker: false,
+            updatedAt: "2026-12-22T08:00:00Z",
+            updatedBy: "user-rs",
+          },
+        },
+      },
+      updatedAt: "2026-12-22T08:00:00Z",
+      updatedBy: "user-rs",
+    };
+
+    const normalized = normalizeTaskWorklogs(doc);
+    expect(normalized["2026-12-18"]?.["user-rs"]?.actualDays).toBe(1.0);
+    expect(normalized["2026-12-19"]?.["unassigned"]?.actualDays).toBe(0.5);
+    expect(computeTaskActualDays(doc)).toBe(5.5);
+    expect(computeTaskActualDaysByUser(doc)).toEqual({
+      "user-rs": 3.5,
+      "user-dk": 1.5,
+      unassigned: 0.5,
+    });
+    // Latest date <= 2026-12-21 has user-dk isBlocker === true
+    expect(isTaskLatestBlockerActive(doc, false, "2026-12-21")).toBe(true);
+    // Latest date <= 2026-12-22 has only user-rs isBlocker === false
+    expect(isTaskLatestBlockerActive(doc, false, "2026-12-22")).toBe(false);
+    // Final column suppresses active blocker
+    expect(isTaskLatestBlockerActive(doc, true, "2026-12-21")).toBe(false);
+  });
+
+  it("handles getEffectivePlanUpdatedAt across undefined, null, and string without coalescing null", () => {
+    expect(getEffectivePlanUpdatedAt(null)).toBeNull();
+    expect(getEffectivePlanUpdatedAt(undefined)).toBeNull();
+    expect(
+      getEffectivePlanUpdatedAt({ planUpdatedAt: undefined, updatedAt: "2026-12-18T00:00:00Z" }),
+    ).toBe("2026-12-18T00:00:00Z");
+    expect(
+      getEffectivePlanUpdatedAt({ planUpdatedAt: null, updatedAt: "2026-12-21T00:00:00Z" }),
+    ).toBeNull();
+    expect(
+      getEffectivePlanUpdatedAt({
+        planUpdatedAt: "2026-12-15T00:00:00Z",
+        updatedAt: "2026-12-21T00:00:00Z",
+      }),
+    ).toBe("2026-12-15T00:00:00Z");
+  });
+
+  it("rejects prototype keys in safeUserIdSchema and enforces SavedView axis/span bounds", () => {
+    expect(safeUserIdSchema.safeParse("user-rs").success).toBe(true);
+    expect(safeUserIdSchema.safeParse("__proto__").success).toBe(false);
+    expect(safeUserIdSchema.safeParse("constructor").success).toBe(false);
+    expect(safeUserIdSchema.safeParse("prototype").success).toBe(false);
+    expect(safeUserIdSchema.safeParse("bad/id").success).toBe(false);
+
+    // Valid pivot config
+    expect(
+      savedViewConfigSchema.safeParse({
+        mode: "pivot",
+        rows: "assignee",
+        cols: "label",
+        metrics: ["logged", "timeoff", "capacity_delta"],
+        filters: {
+          projectIds: [],
+          assigneeIds: [],
+          statusSlugs: [],
+          labelNames: [],
+          from: "2026-08-01",
+          to: "2026-12-31",
+        },
+        inheritParentLabels: true,
+        labelFilter: { names: ["product-dev"] },
+        includeTimeOffRows: true,
+      }).success,
+    ).toBe(true);
+
+    // Rejects > 732d span
+    expect(
+      savedViewConfigSchema.safeParse({
+        mode: "pivot",
+        rows: "project",
+        cols: "month",
+        metrics: ["logged"],
+        filters: {
+          projectIds: [],
+          assigneeIds: [],
+          statusSlugs: [],
+          labelNames: [],
+          from: "2024-01-01",
+          to: "2026-12-31",
+        },
+      }).success,
+    ).toBe(false);
+
+    // Rejects timeoff on non-assignee rows
+    expect(
+      savedViewConfigSchema.safeParse({
+        mode: "pivot",
+        rows: "project",
+        cols: "label",
+        metrics: ["logged", "timeoff"],
+      }).success,
+    ).toBe(false);
+
+    // Rejects overdue on non-time cols
+    expect(
+      savedViewConfigSchema.safeParse({
+        mode: "pivot",
+        rows: "project",
+        cols: "label",
+        metrics: ["logged", "overdue"],
+      }).success,
+    ).toBe(false);
+
+    // Rejects rows === cols and project_task x project
+    expect(
+      savedViewConfigSchema.safeParse({
+        mode: "pivot",
+        rows: "label",
+        cols: "label",
+        metrics: ["logged"],
+      }).success,
+    ).toBe(false);
+    expect(
+      savedViewConfigSchema.safeParse({
+        mode: "pivot",
+        rows: "project_task",
+        cols: "project",
+        metrics: ["logged"],
+      }).success,
+    ).toBe(false);
+
+    // Rejects flat_worklog with non-assignee/non-none axes
+    expect(
+      savedViewConfigSchema.safeParse({
+        mode: "flat_worklog",
+        rows: "project",
+        cols: "month",
+        metrics: ["logged"],
+      }).success,
+    ).toBe(false);
+
+    // Generic computeStoryRollups exposes parentsByChild and works with minimal RollupTaskInput
+    const minimal = computeStoryRollups({
+      allTasks: [
+        { id: "p1", number: 1, title: "Parent", status: "todo", assigneeId: null, startDate: null, dueDate: null },
+        { id: "c1", number: 2, title: "Child", status: "done", assigneeId: "u1", startDate: null, dueDate: null },
+      ],
+      relations: [{ id: "rel-1", sourceTaskId: "p1", targetTaskId: "c1", relationType: "subtask" }],
+      effortByTaskId: {},
+      finalStatusSlugs: new Set(["done"]),
+      todayDate: "2026-12-21",
+    });
+    expect(minimal.parentsByChild.get("c1")).toEqual(["p1"]);
   });
 });
